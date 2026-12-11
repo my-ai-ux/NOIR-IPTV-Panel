@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import UIKit
 
 @main
 struct NOIRPanelApp: App {
@@ -84,7 +85,9 @@ class PanelStore: ObservableObject {
     @Published var syncStatus = "جاهز للمزامنة"
 
     let serverURL = "https://noir-server.mkdos101.workers.dev"
-    let adminKey = "noir2026"
+
+    // ضع مفتاحاً جديداً بعد تدوير المفتاح السابق، ولا تستخدم مفتاحاً سبق نشره داخل التطبيق.
+    let adminKey = "ADD_YOUR_ROTATED_ADMIN_KEY_HERE"
 
     init() { load() }
 
@@ -204,7 +207,6 @@ class PanelStore: ObservableObject {
                           let metas = catJson["metas"] as? [[String: Any]] else { continue }
 
                     for meta in metas.prefix(maxItemsPerCatalog) {
-                        // فاصل زمني آمن (0.6 ثانية) لحماية TorBox من Rate Limit
                         try? await Task.sleep(nanoseconds: 600_000_000)
 
                         guard let itemId = meta["id"] as? String,
@@ -458,6 +460,11 @@ class PanelStore: ObservableObject {
     }
 
     func syncToCloud() {
+        guard adminKey != "ADD_YOUR_ROTATED_ADMIN_KEY_HERE",
+              !adminKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            syncStatus = "أضف مفتاح الإدارة الجديد لإتمام المزامنة"
+            return
+        }
         guard let url = URL(string: "\(serverURL)/api/sync") else { return }
         isSyncing = true
         syncStatus = "جاري الرفع..."
@@ -510,6 +517,11 @@ class PanelStore: ObservableObject {
     }
 
     func pullFromCloud() {
+        guard adminKey != "ADD_YOUR_ROTATED_ADMIN_KEY_HERE",
+              !adminKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            syncStatus = "أضف مفتاح الإدارة الجديد لإتمام المزامنة"
+            return
+        }
         guard let url = URL(string: "\(serverURL)/api/data") else { return }
         isSyncing = true
         syncStatus = "جاري الاسترجاع..."
@@ -737,6 +749,9 @@ struct ContentManagerView: View {
                     List {
                         ForEach(filteredChannels) { ch in
                             HStack(spacing: 12) {
+                                // صورة البوستر أو شعار القناة داخل قائمة الإدارة
+                                MediaArtworkView(url: ch.logo, type: ch.type, width: 68)
+
                                 VStack {
                                     Circle()
                                         .fill(healthColor(ch.health))
@@ -1005,6 +1020,22 @@ struct AddEditChannelSheet: View {
                         .disableAutocorrection(true)
                     TextField("رابط البوستر / الشعار (اختياري)", text: $logo)
                         .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+
+                    // معاينة مباشرة تتغير تلقائياً مع تعديل رابط الصورة
+                    if !logo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        HStack {
+                            Spacer()
+                            VStack(spacing: 8) {
+                                MediaArtworkView(url: logo, type: type, width: 120)
+                                Text("معاينة الصورة")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                    }
                 }
 
                 if type != .live {
