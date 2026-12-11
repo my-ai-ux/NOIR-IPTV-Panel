@@ -75,21 +75,171 @@ struct SubUser: Identifiable, Codable, Equatable {
     var createdAt: Date = Date()
 }
 
+struct IPTVPanel: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var createdAt: String = ISO8601DateFormatter().string(from: Date())
+}
+
+struct PanelSource: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var type: String
+    var url: String
+    var host: String = ""
+    var username: String = ""
+    var password: String = ""
+    var isEnabled: Bool = true
+    var createdAt: Date = Date()
+    var lastSyncedAt: Date? = nil
+}
+
 // MARK: - Store & Cloud Sync
 @MainActor
 class PanelStore: ObservableObject {
-    @Published var channels: [ChannelItem] = [] { didSet { save() } }
-    @Published var users: [SubUser] = [] { didSet { save() } }
-    @Published var savedCategories: [String] = ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"] { didSet { save() } }
+    @Published var channels: [ChannelItem] = [] { didSet { if !isLoadingLocal { save() } } }
+    @Published var users: [SubUser] = [] { didSet { if !isLoadingLocal { save() } } }
+    @Published var savedCategories: [String] = ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"] { didSet { if !isLoadingLocal { save() } } }
+    @Published var sources: [PanelSource] = [] { didSet { if !isLoadingLocal { save() } } }
+    @Published var panels: [IPTVPanel] = [IPTVPanel(id: "default", name: "الرئيسية")]
+    @Published var currentPanelID = "default"
     @Published var isSyncing = false
     @Published var syncStatus = "جاهز للمزامنة"
+    @Published var panelStatus = ""
 
+    private var isLoadingLocal = false
     let serverURL = "https://noir-server.mkdos101.workers.dev"
 
-    // ضع مفتاحاً جديداً بعد تدوير المفتاح السابق، ولا تستخدم مفتاحاً سبق نشره داخل التطبيق.
+    // لا تضع مفتاح Cloudflare الحقيقي داخل تطبيق منشور؛ هذا مكان الإعداد الحالي فقط.
     let adminKey = "ADD_YOUR_ROTATED_ADMIN_KEY_HERE"
 
-    init() { load() }
+    init() {
+        load()
+        fetchPanels()
+    }
+
+    var currentPanel: IPTVPanel {
+        panels.first(where: { $0.id == currentPanelID }) ?? IPTVPanel(id: "default", name: "الرئيسية")
+    }
+
+    private var isAdminConfigured: Bool {
+        let key = adminKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !key.isEmpty && key != "ADD_YOUR_ROTATED_ADMIN_KEY_HERE"
+    }
+
+    private func authorizedRequest(path: String, method: String = "GET", body: [String: Any]? = nil) -> URLRequest? {
+        guard isAdminConfigured,
+              let url = URL(string: "\(serverURL)\(path)") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(adminKey)", forHTTPHeaderField: "Authorization")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return request
+    }
+
+    func fetchPanels() {
+        guard let request = authorizedRequest(path: "/api/panels") else {
+            panelStatus = "مفتاح الإدارة غير مضبوط داخل التطبيق"
+            return
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            Task { @MainActor in
+                guard let data,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200,
+                      error == nil,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rows = json["panels"] as? [[String: Any]] else {
+                    self.panelStatus = "تعذر تحميل اللوحات من السيرفر"
+                    return
+                }
+                let loaded = rows.compactMap { row -> IPTVPanel? in
+                    guard let id = row["id"] as? String,
+                          let name = row["name"] as? String else { return nil }
+                    return IPTVPanel(id: id, name: name, createdAt: row["createdAt"] as? String ?? "")
+                }
+                if !loaded.isEmpty { self.panels = loaded }
+                if !self.panels.contains(where: { $0.id == self.currentPanelID }) {
+                    self.switchPanel(to: "default", pull: false)
+                }
+                self.panelStatus = "\(self.panels.count) لوحة"
+            }
+        }.resume()
+    }
+
+    func createPanel(name: String, completion: @escaping (String) -> Void) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { completion("اكتب اسم اللوحة أولاً"); return }
+        guard let request = authorizedRequest(path: "/api/panels", method: "POST", body: ["name": clean]) else {
+            completion("مفتاح الإدارة غير مضبوط داخل التطبيق"); return
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            Task { @MainActor in
+                guard let data, let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      error == nil,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let row = json["panel"] as? [String: Any],
+                      let id = row["id"] as? String,
+                      let name = row["name"] as? String else {
+                    completion("فشل إنشاء اللوحة. تحقق من الاتصال أو اسم اللوحة."); return
+                }
+                let panel = IPTVPanel(id: id, name: name, createdAt: row["createdAt"] as? String ?? "")
+                self.panels.append(panel)
+                self.switchPanel(to: id, pull: false)
+                completion("تم إنشاء اللوحة وفتحها")
+            }
+        }.resume()
+    }
+
+    func renamePanel(id: String, name: String, completion: @escaping (String) -> Void) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { completion("اسم اللوحة مطلوب"); return }
+        guard let request = authorizedRequest(path: "/api/panels/\(id)", method: "PUT", body: ["name": clean]) else {
+            completion("مفتاح الإدارة غير مضبوط داخل التطبيق"); return
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            Task { @MainActor in
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil else {
+                    completion("تعذر تعديل اسم اللوحة"); return
+                }
+                if let index = self.panels.firstIndex(where: { $0.id == id }) { self.panels[index].name = clean }
+                completion("تم تعديل اسم اللوحة")
+            }
+        }.resume()
+    }
+
+    func deletePanel(id: String, completion: @escaping (String) -> Void) {
+        guard id != "default" else { completion("لا يمكن حذف اللوحة الرئيسية"); return }
+        guard let request = authorizedRequest(path: "/api/panels/\(id)", method: "DELETE") else {
+            completion("مفتاح الإدارة غير مضبوط داخل التطبيق"); return
+        }
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            Task { @MainActor in
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil else {
+                    completion("تعذر حذف اللوحة"); return
+                }
+                self.panels.removeAll { $0.id == id }
+                if self.currentPanelID == id { self.switchPanel(to: "default", pull: false) }
+                completion("تم حذف اللوحة")
+            }
+        }.resume()
+    }
+
+    func switchPanel(to id: String, pull: Bool = false) {
+        guard panels.contains(where: { $0.id == id }) else { return }
+        if id == currentPanelID {
+            if pull { pullFromCloud() }
+            return
+        }
+        save()
+        currentPanelID = id
+        UserDefaults.standard.set(id, forKey: "noir_v5_current_panel")
+        loadPanelData(id: id)
+        if pull { pullFromCloud() }
+    }
 
     var allAvailableGroups: [String] {
         let fromChannels = channels.map { $0.group }
@@ -299,6 +449,7 @@ class PanelStore: ObservableObject {
 
                 self.isSyncing = false
                 if addedCount > 0 {
+                    self.saveSource(PanelSource(name: addonName, type: "Stremio", url: clean))
                     self.syncToCloud()
                     completion("تم سحب \(addedCount) فيلم/مسلسل بأمان تام ورفعها للسيرفر!")
                 } else {
@@ -359,7 +510,15 @@ class PanelStore: ObservableObject {
         return importedCount
     }
 
-    func importFromM3UURL(_ urlString: String, completion: @escaping (String) -> Void) {
+    func importFromM3UURL(
+        _ urlString: String,
+        sourceType: String = "M3U",
+        sourceName: String = "قائمة M3U",
+        sourceHost: String = "",
+        sourceUsername: String = "",
+        sourcePassword: String = "",
+        completion: @escaping (String) -> Void
+    ) {
         let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: clean) else {
             completion("الرابط غير صحيح")
@@ -377,6 +536,16 @@ class PanelStore: ObservableObject {
                     return
                 }
                 let count = self.importM3U(rawText: content, defaultType: .live)
+                if count > 0 {
+                    self.saveSource(PanelSource(
+                        name: sourceName,
+                        type: sourceType,
+                        url: clean,
+                        host: sourceHost,
+                        username: sourceUsername,
+                        password: sourcePassword
+                    ))
+                }
                 completion(count > 0 ? "تم نسخ واستيراد \(count) عنصر بنجاح!" : "الملف فارغ أو لا يحتوي روابط صالحة")
             }
         }.resume()
@@ -391,7 +560,15 @@ class PanelStore: ObservableObject {
         let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let m3uLink = "\(cleanHost)/get.php?username=\(u)&password=\(p)&type=m3u_plus&output=ts"
-        importFromM3UURL(m3uLink, completion: completion)
+        importFromM3UURL(
+            m3uLink,
+            sourceType: "Xtream",
+            sourceName: "Xtream · \(u)",
+            sourceHost: cleanHost,
+            sourceUsername: u,
+            sourcePassword: p,
+            completion: completion
+        )
     }
 
     private func extractAttribute(from line: String, key: String) -> String? {
@@ -459,89 +636,102 @@ class PanelStore: ObservableObject {
         }
     }
 
-    func syncToCloud() {
-        guard adminKey != "ADD_YOUR_ROTATED_ADMIN_KEY_HERE",
-              !adminKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            syncStatus = "أضف مفتاح الإدارة الجديد لإتمام المزامنة"
-            return
+    func saveSource(_ source: PanelSource) {
+        if let index = sources.firstIndex(where: { $0.type == source.type && $0.url == source.url && $0.username == source.username }) {
+            var updated = source
+            updated.id = sources[index].id
+            updated.createdAt = sources[index].createdAt
+            sources[index] = updated
+        } else {
+            sources.insert(source, at: 0)
         }
-        guard let url = URL(string: "\(serverURL)/api/sync") else { return }
-        isSyncing = true
-        syncStatus = "جاري الرفع..."
+        syncToCloud()
+    }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(adminKey)", forHTTPHeaderField: "Authorization")
+    func deleteSource(id: UUID) {
+        sources.removeAll { $0.id == id }
+        syncToCloud()
+    }
 
-        let activeUsers = users.filter { $0.isActive }
-        let payload: [String: Any] = [
+    func syncToCloud() {
+        guard let request = authorizedRequest(path: "/api/sync", method: "POST", body: [
+            "panelId": currentPanelID,
             "channels": channels.map { ch in
                 [
-                    "name": ch.name,
-                    "group": ch.group,
-                    "logo": ch.logo,
-                    "url": ch.url,
-                    "type": ch.type.serverCode,
-                    "plot": ch.plot,
-                    "cast": ch.cast,
-                    "rating": ch.rating,
+                    "name": ch.name, "group": ch.group, "logo": ch.logo,
+                    "url": ch.url, "type": ch.type.serverCode,
+                    "plot": ch.plot, "cast": ch.cast, "rating": ch.rating,
                     "year": ch.year,
                     "episodes": ch.episodes.map { [
-                        "season": $0.season,
-                        "episode": $0.episode,
-                        "title": $0.title,
-                        "url": $0.url
+                        "season": $0.season, "episode": $0.episode,
+                        "title": $0.title, "url": $0.url
                     ] }
                 ] as [String: Any]
             },
-            "users": activeUsers.map { [
-                "username": $0.username,
-                "password": $0.password,
-                "daysValid": $0.daysValid
-            ] }
-        ]
-
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-        URLSession.shared.dataTask(with: request) { _, response, error in
+            // نرسل الموقوفين أيضاً حتى لا تختفي حساباتهم من السيرفر.
+            "users": users.map { user in
+                [
+                    "username": user.username,
+                    "password": user.password,
+                    "daysValid": user.daysValid,
+                    "isActive": user.isActive,
+                    "createdAt": ISO8601DateFormatter().string(from: user.createdAt)
+                ] as [String: Any]
+            },
+            "sources": sources.map { source in
+                [
+                    "id": source.id.uuidString,
+                    "name": source.name,
+                    "type": source.type,
+                    "url": source.url,
+                    "host": source.host,
+                    "username": source.username,
+                    "password": source.password,
+                    "isEnabled": source.isEnabled,
+                    "createdAt": ISO8601DateFormatter().string(from: source.createdAt),
+                    "lastSyncedAt": source.lastSyncedAt.map { ISO8601DateFormatter().string(from: $0) } ?? ""
+                ] as [String: Any]
+            }
+        ]) else {
+            syncStatus = "مفتاح الإدارة غير مضبوط داخل التطبيق"
+            return
+        }
+        isSyncing = true
+        syncStatus = "جاري رفع لوحة \(currentPanel.name)..."
+        URLSession.shared.dataTask(with: request) { data, response, error in
             Task { @MainActor in
                 self.isSyncing = false
                 if let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil {
-                    self.syncStatus = "محدّث ✓"
+                    self.syncStatus = "تم تحديث \(self.currentPanel.name) ✓"
                 } else {
-                    self.syncStatus = "خطأ اتصال!"
+                    let serverMessage = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    self.syncStatus = serverMessage.isEmpty ? "فشل رفع اللوحة" : "فشل الرفع: \(serverMessage)"
                 }
             }
         }.resume()
     }
 
     func pullFromCloud() {
-        guard adminKey != "ADD_YOUR_ROTATED_ADMIN_KEY_HERE",
-              !adminKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            syncStatus = "أضف مفتاح الإدارة الجديد لإتمام المزامنة"
+        guard let encodedID = currentPanelID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let request = authorizedRequest(path: "/api/data?panelId=\(encodedID)") else {
+            syncStatus = "مفتاح الإدارة غير مضبوط داخل التطبيق"
             return
         }
-        guard let url = URL(string: "\(serverURL)/api/data") else { return }
         isSyncing = true
-        syncStatus = "جاري الاسترجاع..."
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(adminKey)", forHTTPHeaderField: "Authorization")
-
+        syncStatus = "جاري استرجاع لوحة \(currentPanel.name)..."
         URLSession.shared.dataTask(with: request) { data, response, error in
             Task { @MainActor in
                 self.isSyncing = false
-                guard let data = data,
+                guard let data,
                       let http = response as? HTTPURLResponse,
                       http.statusCode == 200,
                       error == nil,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.syncStatus = "فشل الاسترجاع"
+                    self.syncStatus = "فشل استرجاع اللوحة"
                     return
                 }
 
+                self.isLoadingLocal = true
                 if let rawChannels = json["channels"] as? [[String: Any]] {
                     self.channels = rawChannels.compactMap { dict in
                         guard let name = dict["name"] as? String,
@@ -553,30 +743,19 @@ class PanelStore: ObservableObject {
                         let cast = dict["cast"] as? String ?? ""
                         let rating = dict["rating"] as? String ?? ""
                         let year = dict["year"] as? String ?? ""
-                        var eps: [SeriesEpisode] = []
-                        if let rawEps = dict["episodes"] as? [[String: Any]] {
-                            eps = rawEps.compactMap { e in
-                                guard let u = e["url"] as? String else { return nil }
-                                return SeriesEpisode(
-                                    season: e["season"] as? Int ?? 1,
-                                    episode: e["episode"] as? Int ?? 1,
-                                    title: e["title"] as? String ?? "حلقة",
-                                    url: u
-                                )
-                            }
+                        let episodes = (dict["episodes"] as? [[String: Any]] ?? []).compactMap { item -> SeriesEpisode? in
+                            guard let episodeURL = item["url"] as? String else { return nil }
+                            return SeriesEpisode(
+                                season: item["season"] as? Int ?? 1,
+                                episode: item["episode"] as? Int ?? 1,
+                                title: item["title"] as? String ?? "حلقة",
+                                url: episodeURL
+                            )
                         }
-                        self.registerCategory(group)
                         return ChannelItem(
-                            name: name,
-                            group: group,
-                            logo: logo,
-                            url: streamUrl,
-                            type: MediaType.fromServer(typeStr),
-                            plot: plot,
-                            cast: cast,
-                            rating: rating,
-                            year: year,
-                            episodes: eps
+                            name: name, group: group, logo: logo, url: streamUrl,
+                            type: MediaType.fromServer(typeStr), plot: plot,
+                            cast: cast, rating: rating, year: year, episodes: episodes
                         )
                     }
                 }
@@ -585,12 +764,43 @@ class PanelStore: ObservableObject {
                     self.users = rawUsers.compactMap { dict in
                         guard let username = dict["username"] as? String,
                               let password = dict["password"] as? String else { return nil }
-                        let days = dict["daysValid"] as? Int ?? 30
-                        return SubUser(username: username, password: password, daysValid: days)
+                        let createdString = dict["createdAt"] as? String ?? ""
+                        let createdDate = ISO8601DateFormatter().date(from: createdString) ?? Date()
+                        return SubUser(
+                            username: username,
+                            password: password,
+                            daysValid: dict["daysValid"] as? Int ?? 30,
+                            isActive: dict["isActive"] as? Bool ?? true,
+                            createdAt: createdDate
+                        )
                     }
                 }
 
-                self.syncStatus = "تم الاسترجاع ✓"
+                if let rawSources = json["sources"] as? [[String: Any]] {
+                    self.sources = rawSources.compactMap { dict in
+                        guard let name = dict["name"] as? String,
+                              let type = dict["type"] as? String else { return nil }
+                        let created = ISO8601DateFormatter().date(from: dict["createdAt"] as? String ?? "") ?? Date()
+                        let last = (dict["lastSyncedAt"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+                        return PanelSource(
+                            id: UUID(uuidString: dict["id"] as? String ?? "") ?? UUID(),
+                            name: name,
+                            type: type,
+                            url: dict["url"] as? String ?? "",
+                            host: dict["host"] as? String ?? "",
+                            username: dict["username"] as? String ?? "",
+                            password: dict["password"] as? String ?? "",
+                            isEnabled: dict["isEnabled"] as? Bool ?? true,
+                            createdAt: created,
+                            lastSyncedAt: last
+                        )
+                    }
+                }
+
+                self.savedCategories = Array(Set(self.channels.map { $0.group } + ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"])).sorted()
+                self.isLoadingLocal = false
+                self.save()
+                self.syncStatus = "تم استرجاع لوحة \(self.currentPanel.name) ✓"
             }
         }.resume()
     }
@@ -604,27 +814,46 @@ class PanelStore: ObservableObject {
     }
 
     private func save() {
-        if let chData = try? JSONEncoder().encode(channels) {
-            UserDefaults.standard.set(chData, forKey: "noir_v4_channels")
+        let defaults = UserDefaults.standard
+        let suffix = currentPanelID
+        if let data = try? JSONEncoder().encode(channels) {
+            defaults.set(data, forKey: "noir_v5_channels_\(suffix)")
+            if suffix == "default" { defaults.set(data, forKey: "noir_v4_channels") }
         }
-        if let uData = try? JSONEncoder().encode(users) {
-            UserDefaults.standard.set(uData, forKey: "noir_v4_users")
+        if let data = try? JSONEncoder().encode(users) {
+            defaults.set(data, forKey: "noir_v5_users_\(suffix)")
+            if suffix == "default" { defaults.set(data, forKey: "noir_v4_users") }
         }
-        UserDefaults.standard.set(savedCategories, forKey: "noir_v4_cats")
+        if let data = try? JSONEncoder().encode(sources) {
+            defaults.set(data, forKey: "noir_v5_sources_\(suffix)")
+        }
+        defaults.set(savedCategories, forKey: "noir_v5_cats_\(suffix)")
+        if suffix == "default" { defaults.set(savedCategories, forKey: "noir_v4_cats") }
     }
 
     private func load() {
-        if let chData = UserDefaults.standard.data(forKey: "noir_v4_channels"),
-           let decoded = try? JSONDecoder().decode([ChannelItem].self, from: chData) {
-            channels = decoded
-        }
-        if let uData = UserDefaults.standard.data(forKey: "noir_v4_users"),
-           let decoded = try? JSONDecoder().decode([SubUser].self, from: uData) {
-            users = decoded
-        }
-        if let cats = UserDefaults.standard.stringArray(forKey: "noir_v4_cats") {
-            savedCategories = cats
-        }
+        currentPanelID = UserDefaults.standard.string(forKey: "noir_v5_current_panel") ?? "default"
+        loadPanelData(id: currentPanelID)
+    }
+
+    private func loadPanelData(id: String) {
+        isLoadingLocal = true
+        let defaults = UserDefaults.standard
+        let channelKey = "noir_v5_channels_\(id)"
+        let userKey = "noir_v5_users_\(id)"
+        let sourceKey = "noir_v5_sources_\(id)"
+        let categoryKey = "noir_v5_cats_\(id)"
+
+        let channelData = defaults.data(forKey: channelKey) ?? (id == "default" ? defaults.data(forKey: "noir_v4_channels") : nil)
+        let userData = defaults.data(forKey: userKey) ?? (id == "default" ? defaults.data(forKey: "noir_v4_users") : nil)
+        let categoryData = defaults.stringArray(forKey: categoryKey) ?? (id == "default" ? defaults.stringArray(forKey: "noir_v4_cats") : nil)
+
+        channels = channelData.flatMap { try? JSONDecoder().decode([ChannelItem].self, from: $0) } ?? []
+        users = userData.flatMap { try? JSONDecoder().decode([SubUser].self, from: $0) } ?? []
+        sources = defaults.data(forKey: sourceKey).flatMap { try? JSONDecoder().decode([PanelSource].self, from: $0) } ?? []
+        savedCategories = categoryData ?? ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"]
+        isLoadingLocal = false
+        save()
     }
 }
 
@@ -663,6 +892,7 @@ struct ContentManagerView: View {
     @State private var showCategorySheet = false
     @State private var editingChannel: ChannelItem?
     @State private var playingURL: URL?
+    @State private var showPanelManager = false
 
     var typeFilters: [String] {
         ["الكل", MediaType.live.rawValue, MediaType.vod.rawValue, MediaType.series.rawValue]
@@ -819,9 +1049,15 @@ struct ContentManagerView: View {
                     .searchable(text: $searchText, prompt: "ابحث عن قناة، فيلم، أو مسلسل...")
                 }
             }
-            .navigationTitle("NOIR Panel")
+            .navigationTitle("NOIR · \(store.currentPanel.name)")
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItemGroup(placement: .navigationBarLeading) {
+                    Button {
+                        showPanelManager = true
+                    } label: {
+                        Label("لوحاتي", systemImage: "square.grid.2x2")
+                            .font(.caption.bold())
+                    }
                     if !store.channels.isEmpty {
                         Button("فحص الكل") { store.checkAllStreams() }
                             .font(.caption.bold())
@@ -838,6 +1074,9 @@ struct ContentManagerView: View {
                         }
                     }
                 }
+            }
+            .sheet(isPresented: $showPanelManager) {
+                PanelManagerSheet(store: store)
             }
             .sheet(isPresented: $showAddSheet) {
                 AddEditChannelSheet(store: store, existingChannel: nil, initialGroup: selectedGroup == "الكل" ? "" : selectedGroup)
@@ -1326,6 +1565,35 @@ struct ToolsView: View {
                     }
                 }
 
+                Section(header: Text("المصادر المحفوظة في هذه اللوحة")) {
+                    if store.sources.isEmpty {
+                        Text("لا توجد مصادر محفوظة في هذه اللوحة بعد.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(store.sources) { source in
+                            HStack(spacing: 10) {
+                                Image(systemName: source.type == "Stremio" ? "sparkles.tv" : "link")
+                                    .foregroundColor(.purple)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(source.name).font(.subheadline.bold())
+                                    Text(source.type + " · " + (source.host.isEmpty ? source.url : source.host))
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button(role: .destructive) {
+                                    store.deleteSource(id: source.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+
                 Section(header: Text("المزامنة السحابية والتصدير")) {
                     Button(action: {
                         UIPasteboard.general.string = store.generateFullM3U()
@@ -1358,6 +1626,142 @@ struct ToolsView: View {
                 Button("حسناً", role: .cancel) {}
             } message: {
                 Text(statusAlert)
+            }
+        }
+    }
+}
+
+// MARK: - Panel Management
+struct PanelManagerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: PanelStore
+    @State private var newPanelName = ""
+    @State private var renamePanelTarget: IPTVPanel?
+    @State private var renameText = ""
+    @State private var deletePanelTarget: IPTVPanel?
+    @State private var message = ""
+    @State private var showMessage = false
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("إنشاء لوحة مستقلة")) {
+                    HStack {
+                        TextField("اسم اللوحة الجديدة", text: $newPanelName)
+                        Button("إنشاء") {
+                            store.createPanel(name: newPanelName) { result in
+                                message = result
+                                showMessage = true
+                                if result.hasPrefix("تم إنشاء") { newPanelName = "" }
+                            }
+                        }
+                        .disabled(newPanelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section(header: Text("لوحاتك"), footer: Text("كل لوحة لها محتواها وأقسامها ومشتركوها ومصادرها بشكل مستقل.")) {
+                    ForEach(store.panels) { panel in
+                        HStack(spacing: 10) {
+                            Button {
+                                store.switchPanel(to: panel.id)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(panel.name)
+                                            .foregroundColor(.primary)
+                                        Text(panel.id == "default" ? "اللوحة الأساسية" : "لوحة مستقلة")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if store.currentPanelID == panel.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundColor(.green)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                renamePanelTarget = panel
+                                renameText = panel.name
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .foregroundColor(.purple)
+                            }
+                            .buttonStyle(.borderless)
+
+                            if panel.id != "default" {
+                                Button(role: .destructive) {
+                                    deletePanelTarget = panel
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Text("حالة اللوحات")
+                        Spacer()
+                        Text(store.panelStatus.isEmpty ? "—" : store.panelStatus)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Button {
+                        store.fetchPanels()
+                    } label: {
+                        Label("تحديث قائمة اللوحات", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+            .navigationTitle("إدارة اللوحات")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("تم") { dismiss() }
+                }
+            }
+            .alert("تعديل اسم اللوحة", isPresented: Binding(
+                get: { renamePanelTarget != nil },
+                set: { if !$0 { renamePanelTarget = nil } }
+            )) {
+                TextField("اسم اللوحة", text: $renameText)
+                Button("حفظ") {
+                    guard let target = renamePanelTarget else { return }
+                    store.renamePanel(id: target.id, name: renameText) { result in
+                        message = result
+                        showMessage = true
+                    }
+                    renamePanelTarget = nil
+                }
+                Button("إلغاء", role: .cancel) { renamePanelTarget = nil }
+            }
+            .confirmationDialog("حذف اللوحة؟", isPresented: Binding(
+                get: { deletePanelTarget != nil },
+                set: { if !$0 { deletePanelTarget = nil } }
+            ), titleVisibility: .visible) {
+                Button("حذف اللوحة ومحتوياتها", role: .destructive) {
+                    guard let target = deletePanelTarget else { return }
+                    store.deletePanel(id: target.id) { result in
+                        message = result
+                        showMessage = true
+                    }
+                    deletePanelTarget = nil
+                }
+                Button("إلغاء", role: .cancel) { deletePanelTarget = nil }
+            } message: {
+                Text("سيتم حذف محتوى ومشتركي ومصادر هذه اللوحة من السيرفر نهائياً.")
+            }
+            .alert("النتيجة", isPresented: $showMessage) {
+                Button("حسناً", role: .cancel) { }
+            } message: {
+                Text(message)
             }
         }
     }
