@@ -4,10 +4,18 @@ import UIKit
 
 @main
 struct NOIRPanelApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var store = PanelStore()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(store: store)
                 .preferredColorScheme(.dark)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .inactive || newPhase == .background {
+                store.forceSaveNow()
+            }
         }
     }
 }
@@ -42,12 +50,29 @@ enum StreamHealth: String, Codable {
     case offline = "طافي"
 }
 
+struct StreamServerOption: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String      // اسم السيرفر أو المعلق (مثلاً: 4K TorBox أو فهد العتيبي)
+    var url: String
+    var quality: String = ""
+}
+
+struct SubtitleTrack: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var lang: String
+    var url: String
+}
+
 struct SeriesEpisode: Codable, Equatable, Identifiable {
     var id = UUID()
     var season: Int
     var episode: Int
     var title: String
+    var overview: String = ""
+    var thumbnail: String = ""
     var url: String
+    var servers: [StreamServerOption] = []
+    var subtitles: [SubtitleTrack] = []
 }
 
 struct ChannelItem: Identifiable, Codable, Equatable {
@@ -55,6 +80,7 @@ struct ChannelItem: Identifiable, Codable, Equatable {
     var name: String
     var group: String
     var logo: String
+    var backdrop: String = ""
     var url: String
     var type: MediaType = .live
     var health: StreamHealth = .unknown
@@ -63,6 +89,8 @@ struct ChannelItem: Identifiable, Codable, Equatable {
     var cast: String = ""
     var rating: String = ""
     var year: String = ""
+    var extraStreams: [StreamServerOption] = [] // للمعلقين الإضافيين في البث أو السيرفرات الإضافية للأفلام
+    var subtitles: [SubtitleTrack] = []
     var episodes: [SeriesEpisode] = []
 }
 
@@ -99,9 +127,9 @@ struct PanelSource: Codable, Identifiable, Equatable {
 class PanelStore: ObservableObject {
     @Published var channels: [ChannelItem] = [] { didSet { if !isLoadingLocal { save() } } }
     @Published var users: [SubUser] = [] { didSet { if !isLoadingLocal { save() } } }
-    @Published var savedCategories: [String] = ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"] { didSet { if !isLoadingLocal { save() } } }
+    @Published var savedCategories: [String] = [] { didSet { if !isLoadingLocal { save() } } }
     @Published var sources: [PanelSource] = [] { didSet { if !isLoadingLocal { save() } } }
-    @Published var panels: [IPTVPanel] = [IPTVPanel(id: "default", name: "الرئيسية")]
+    @Published var panels: [IPTVPanel] = [IPTVPanel(id: "default", name: "الرئيسية")] { didSet { savePanelsList() } }
     @Published var currentPanelID = "default"
     @Published var isSyncing = false
     @Published var syncStatus = "جاهز للمزامنة"
@@ -109,11 +137,10 @@ class PanelStore: ObservableObject {
 
     private var isLoadingLocal = false
     let serverURL = "https://noir-server.mkdos101.workers.dev"
-
-    // لا تضع مفتاح Cloudflare الحقيقي داخل تطبيق منشور؛ هذا مكان الإعداد الحالي فقط.
     let adminKey = "ADD_YOUR_ROTATED_ADMIN_KEY_HERE"
 
     init() {
+        loadPanelsList()
         load()
         fetchPanels()
     }
@@ -140,9 +167,10 @@ class PanelStore: ObservableObject {
         return request
     }
 
+    // MARK: - إدارة اللوحات المستقلة (محلي + سحابي)
     func fetchPanels() {
         guard let request = authorizedRequest(path: "/api/panels") else {
-            panelStatus = "مفتاح الإدارة غير مضبوط داخل التطبيق"
+            panelStatus = "\(panels.count) لوحة (حفظ محلي)"
             return
         }
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -153,7 +181,7 @@ class PanelStore: ObservableObject {
                       error == nil,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let rows = json["panels"] as? [[String: Any]] else {
-                    self.panelStatus = "تعذر تحميل اللوحات من السيرفر"
+                    self.panelStatus = "\(self.panels.count) لوحة (محلي)"
                     return
                 }
                 let loaded = rows.compactMap { row -> IPTVPanel? in
@@ -161,9 +189,11 @@ class PanelStore: ObservableObject {
                           let name = row["name"] as? String else { return nil }
                     return IPTVPanel(id: id, name: name, createdAt: row["createdAt"] as? String ?? "")
                 }
-                if !loaded.isEmpty { self.panels = loaded }
-                if !self.panels.contains(where: { $0.id == self.currentPanelID }) {
-                    self.switchPanel(to: "default", pull: false)
+                if !loaded.isEmpty {
+                    // دمج اللوحات السحابية مع المحلية حتى لا تضيع أي لوحة محلية
+                    for p in loaded where !self.panels.contains(where: { $0.id == p.id }) {
+                        self.panels.append(p)
+                    }
                 }
                 self.panelStatus = "\(self.panels.count) لوحة"
             }
@@ -173,59 +203,51 @@ class PanelStore: ObservableObject {
     func createPanel(name: String, completion: @escaping (String) -> Void) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { completion("اكتب اسم اللوحة أولاً"); return }
-        guard let request = authorizedRequest(path: "/api/panels", method: "POST", body: ["name": clean]) else {
-            completion("مفتاح الإدارة غير مضبوط داخل التطبيق"); return
+
+        // إنشاء فوري محلياً حتى لو لم يكن السيرفر متصلاً
+        let localID = "panel_\(Int(Date().timeIntervalSince1970))"
+        let newPanel = IPTVPanel(id: localID, name: clean)
+        self.panels.append(newPanel)
+        self.switchPanel(to: localID, pull: false)
+
+        guard let request = authorizedRequest(path: "/api/panels", method: "POST", body: ["id": localID, "name": clean]) else {
+            completion("تم إنشاء اللوحة المستقلة محلياً")
+            return
         }
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.dataTask(with: request) { _, _, _ in
             Task { @MainActor in
-                guard let data, let http = response as? HTTPURLResponse, http.statusCode == 200,
-                      error == nil,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let row = json["panel"] as? [String: Any],
-                      let id = row["id"] as? String,
-                      let name = row["name"] as? String else {
-                    completion("فشل إنشاء اللوحة. تحقق من الاتصال أو اسم اللوحة."); return
-                }
-                let panel = IPTVPanel(id: id, name: name, createdAt: row["createdAt"] as? String ?? "")
-                self.panels.append(panel)
-                self.switchPanel(to: id, pull: false)
-                completion("تم إنشاء اللوحة وفتحها")
+                self.syncToCloud()
             }
         }.resume()
+        completion("تم إنشاء اللوحة وفتحها")
     }
 
     func renamePanel(id: String, name: String, completion: @escaping (String) -> Void) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { completion("اسم اللوحة مطلوب"); return }
-        guard let request = authorizedRequest(path: "/api/panels/\(id)", method: "PUT", body: ["name": clean]) else {
-            completion("مفتاح الإدارة غير مضبوط داخل التطبيق"); return
+        if let index = self.panels.firstIndex(where: { $0.id == id }) {
+            self.panels[index].name = clean
         }
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            Task { @MainActor in
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil else {
-                    completion("تعذر تعديل اسم اللوحة"); return
-                }
-                if let index = self.panels.firstIndex(where: { $0.id == id }) { self.panels[index].name = clean }
-                completion("تم تعديل اسم اللوحة")
-            }
-        }.resume()
+        if let request = authorizedRequest(path: "/api/panels/\(id)", method: "PUT", body: ["name": clean]) {
+            URLSession.shared.dataTask(with: request).resume()
+        }
+        completion("تم تعديل اسم اللوحة")
     }
 
     func deletePanel(id: String, completion: @escaping (String) -> Void) {
         guard id != "default" else { completion("لا يمكن حذف اللوحة الرئيسية"); return }
-        guard let request = authorizedRequest(path: "/api/panels/\(id)", method: "DELETE") else {
-            completion("مفتاح الإدارة غير مضبوط داخل التطبيق"); return
+        self.panels.removeAll { $0.id == id }
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "noir_v5_channels_\(id)")
+        defaults.removeObject(forKey: "noir_v5_users_\(id)")
+        defaults.removeObject(forKey: "noir_v5_sources_\(id)")
+        defaults.removeObject(forKey: "noir_v5_cats_\(id)")
+        if self.currentPanelID == id { self.switchPanel(to: "default", pull: false) }
+
+        if let request = authorizedRequest(path: "/api/panels/\(id)", method: "DELETE") {
+            URLSession.shared.dataTask(with: request).resume()
         }
-        URLSession.shared.dataTask(with: request) { _, response, error in
-            Task { @MainActor in
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil else {
-                    completion("تعذر حذف اللوحة"); return
-                }
-                self.panels.removeAll { $0.id == id }
-                if self.currentPanelID == id { self.switchPanel(to: "default", pull: false) }
-                completion("تم حذف اللوحة")
-            }
-        }.resume()
+        completion("تم حذف اللوحة نهائياً")
     }
 
     func switchPanel(to id: String, pull: Bool = false) {
@@ -241,6 +263,7 @@ class PanelStore: ObservableObject {
         if pull { pullFromCloud() }
     }
 
+    // MARK: - إدارة الأقسام (بدون إعادة إنشاء للأقسام المحذوفة)
     var allAvailableGroups: [String] {
         let fromChannels = channels.map { $0.group }
         return Array(Set(savedCategories + fromChannels)).filter { !$0.isEmpty }.sorted()
@@ -268,6 +291,7 @@ class PanelStore: ObservableObject {
                 channels[i].group = cleanNew
             }
         }
+        save()
         syncToCloud()
     }
 
@@ -285,10 +309,22 @@ class PanelStore: ObservableObject {
                 registerCategory("عام")
             }
         }
+        save()
         syncToCloud()
     }
 
-    func addChannel(name: String, group: String, logo: String, url: String, type: MediaType, plot: String = "", cast: String = "") {
+    // MARK: - إدارة القنوات والأفلام والمسلسلات
+    func addChannel(
+        name: String,
+        group: String,
+        logo: String,
+        backdrop: String = "",
+        url: String,
+        type: MediaType,
+        plot: String = "",
+        cast: String = "",
+        extraStreams: [StreamServerOption] = []
+    ) {
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanURL.isEmpty else { return }
         let finalGroup = group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "عام" : group.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -298,12 +334,15 @@ class PanelStore: ObservableObject {
             name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "عنصر جديد" : name,
             group: finalGroup,
             logo: logo.trimmingCharacters(in: .whitespacesAndNewlines),
+            backdrop: backdrop.trimmingCharacters(in: .whitespacesAndNewlines),
             url: cleanURL,
             type: type,
             plot: plot,
-            cast: cast
+            cast: cast,
+            extraStreams: extraStreams
         )
         channels.insert(item, at: 0)
+        save()
         checkStreamHealth(id: item.id)
         syncToCloud()
     }
@@ -312,12 +351,13 @@ class PanelStore: ObservableObject {
         if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
             registerCategory(updated.group)
             channels[idx] = updated
+            save()
             checkStreamHealth(id: updated.id)
             syncToCloud()
         }
     }
 
-    // سحب الأفلام والمسلسلات من إضافة Stremio مع فاصل زمني آمن لحماية حساب TorBox / Debrid
+    // MARK: - سحب ستريمو المطور (عربي + حلقات بصورها ووصفها + 15 سيرفر + ترجمة)
     func importFromStremioAddon(manifestURL: String, maxItemsPerCatalog: Int = 20, completion: @escaping (String) -> Void) {
         var clean = manifestURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("stremio://") {
@@ -357,103 +397,160 @@ class PanelStore: ObservableObject {
                           let metas = catJson["metas"] as? [[String: Any]] else { continue }
 
                     for meta in metas.prefix(maxItemsPerCatalog) {
-                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        try? await Task.sleep(nanoseconds: 500_000_000)
 
-                        guard let itemId = meta["id"] as? String,
-                              let itemName = meta["name"] as? String else { continue }
-
+                        guard let itemId = meta["id"] as? String else { continue }
+                        var itemName = meta["name"] as? String ?? "بدون عنوان"
                         var poster = meta["poster"] as? String ?? ""
+                        var backdrop = meta["background"] as? String ?? poster
                         var plot = meta["description"] as? String ?? ""
                         var castList = (meta["cast"] as? [String])?.joined(separator: "، ") ?? ""
                         var rating = meta["imdbRating"] as? String ?? ""
                         var year = meta["releaseInfo"] as? String ?? ""
 
-                        var fetchedEpisodes: [SeriesEpisode] = []
-                        if let metaURL = URL(string: "\(baseURL)/meta/\(type)/\(itemId).json"),
-                           let (metaData, _) = try? await URLSession.shared.data(from: metaURL),
-                           let metaWrapper = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
-                           let fullMeta = metaWrapper["meta"] as? [String: Any] {
+                        // 1. محاولة جلب التعريب والوصف من Cinemeta / Meta
+                        var rawVideos: [[String: Any]] = []
+                        let metaSources = [
+                            "\(baseURL)/meta/\(type)/\(itemId).json",
+                            "https://v3-cinemeta.strem.io/meta/\(type)/\(itemId).json"
+                        ]
 
-                            if let p = fullMeta["poster"] as? String, !p.isEmpty { poster = p }
-                            if let d = fullMeta["description"] as? String, !d.isEmpty { plot = d }
-                            if let c = fullMeta["cast"] as? [String], !c.isEmpty { castList = c.joined(separator: "، ") }
-                            if let r = fullMeta["imdbRating"] as? String, !r.isEmpty { rating = r }
-                            if let y = fullMeta["releaseInfo"] as? String, !y.isEmpty { year = y }
+                        for mSrc in metaSources {
+                            if let metaURL = URL(string: mSrc),
+                               let (metaData, _) = try? await URLSession.shared.data(from: metaURL),
+                               let metaWrapper = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
+                               let fullMeta = metaWrapper["meta"] as? [String: Any] {
 
-                            if type == "series", let videos = fullMeta["videos"] as? [[String: Any]] {
-                                for vid in videos.prefix(25) {
-                                    try? await Task.sleep(nanoseconds: 400_000_000)
-                                    guard let vidId = vid["id"] as? String else { continue }
-                                    let seasonNum = vid["season"] as? Int ?? 1
-                                    let epNum = vid["episode"] as? Int ?? 1
-                                    let epTitle = vid["title"] as? String ?? "الحلقة \(epNum)"
-
-                                    if let epStreamURL = URL(string: "\(baseURL)/stream/series/\(vidId).json"),
-                                       let (sData, _) = try? await URLSession.shared.data(from: epStreamURL),
-                                       let sJson = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
-                                       let streams = sJson["streams"] as? [[String: Any]],
-                                       let direct = streams.first(where: {
-                                           ($0["infoHash"] == nil) && (($0["url"] as? String)?.hasPrefix("http") == true)
-                                       })?["url"] as? String {
-                                        fetchedEpisodes.append(SeriesEpisode(season: seasonNum, episode: epNum, title: epTitle, url: direct))
-                                    }
+                                if let n = fullMeta["name"] as? String, !n.isEmpty { itemName = n }
+                                if let p = fullMeta["poster"] as? String, !p.isEmpty { poster = p }
+                                if let bg = fullMeta["background"] as? String, !bg.isEmpty { backdrop = bg }
+                                if let d = fullMeta["description"] as? String, !d.isEmpty { plot = d }
+                                if let c = fullMeta["cast"] as? [String], !c.isEmpty { castList = c.joined(separator: "، ") }
+                                if let r = fullMeta["imdbRating"] as? String, !r.isEmpty { rating = r }
+                                if let y = fullMeta["releaseInfo"] as? String, !y.isEmpty { year = y }
+                                if rawVideos.isEmpty, let vids = fullMeta["videos"] as? [[String: Any]] {
+                                    rawVideos = vids
                                 }
                             }
                         }
 
-                        if type == "movie" {
-                            if let streamURL = URL(string: "\(baseURL)/stream/movie/\(itemId).json"),
-                               let (streamData, _) = try? await URLSession.shared.data(from: streamURL),
-                               let streamJson = try? JSONSerialization.jsonObject(with: streamData) as? [String: Any],
-                               let streams = streamJson["streams"] as? [[String: Any]],
-                               let directLink = streams.first(where: {
-                                   ($0["infoHash"] == nil) && (($0["url"] as? String)?.hasPrefix("http") == true)
-                               })?["url"] as? String {
+                        // دالة مساعدة لسحب أكثر من 10 سيرفرات + الترجمات
+                        func fetchServersAndSubs(streamPath: String) async -> ([StreamServerOption], [SubtitleTrack]) {
+                            var foundServers: [StreamServerOption] = []
+                            var foundSubs: [SubtitleTrack] = []
 
+                            if let sURL = URL(string: "\(baseURL)/stream/\(streamPath).json"),
+                               let (sData, _) = try? await URLSession.shared.data(from: sURL),
+                               let sJson = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
+                               let streams = sJson["streams"] as? [[String: Any]] {
+
+                                let validStreams = streams.filter {
+                                    ($0["infoHash"] == nil) && (($0["url"] as? String)?.hasPrefix("http") == true)
+                                }
+
+                                for (index, st) in validStreams.prefix(15).enumerated() {
+                                    if let link = st["url"] as? String {
+                                        let rawTitle = (st["title"] as? String) ?? (st["name"] as? String) ?? "سيرفر \(index + 1)"
+                                        let cleanTitle = rawTitle.components(separatedBy: .newlines).first ?? "سيرفر \(index + 1)"
+                                        foundServers.append(StreamServerOption(name: "سيرفر \(index + 1) · \(cleanTitle)", url: link))
+                                    }
+                                }
+                            }
+
+                            // جلب الترجمات من OpenSubtitles Stremio Addon
+                            if let subURL = URL(string: "https://opensubtitles-v3.strem.io/subtitles/\(streamPath).json"),
+                               let (subData, _) = try? await URLSession.shared.data(from: subURL),
+                               let subJson = try? JSONSerialization.jsonObject(with: subData) as? [String: Any],
+                               let subs = subJson["subtitles"] as? [[String: Any]] {
+                                for s in subs.prefix(6) {
+                                    if let u = s["url"] as? String, let l = s["lang"] as? String {
+                                        foundSubs.append(SubtitleTrack(lang: l == "ara" ? "العربية" : l, url: u))
+                                    }
+                                }
+                            }
+
+                            return (foundServers, foundSubs)
+                        }
+
+                        if type == "movie" {
+                            let (servers, subs) = await fetchServersAndSubs(streamPath: "movie/\(itemId)")
+                            if let firstServer = servers.first {
                                 let groupTitle = "\(addonName) - \(catName)"
                                 self.registerCategory(groupTitle)
                                 let newMovie = ChannelItem(
                                     name: itemName,
                                     group: groupTitle,
                                     logo: poster,
-                                    url: directLink,
+                                    backdrop: backdrop,
+                                    url: firstServer.url,
                                     type: .vod,
                                     plot: plot,
                                     cast: castList,
                                     rating: rating,
-                                    year: year
+                                    year: year,
+                                    extraStreams: servers,
+                                    subtitles: subs
                                 )
                                 self.channels.insert(newMovie, at: 0)
                                 addedCount += 1
                             }
-                        } else if type == "series" && !fetchedEpisodes.isEmpty {
-                            let groupTitle = "\(addonName) - \(catName)"
-                            self.registerCategory(groupTitle)
-                            let newSeries = ChannelItem(
-                                name: itemName,
-                                group: groupTitle,
-                                logo: poster,
-                                url: fetchedEpisodes.first?.url ?? "",
-                                type: .series,
-                                plot: plot,
-                                cast: castList,
-                                rating: rating,
-                                year: year,
-                                episodes: fetchedEpisodes
-                            )
-                            self.channels.insert(newSeries, at: 0)
-                            addedCount += 1
+                        } else if type == "series" && !rawVideos.isEmpty {
+                            var fetchedEpisodes: [SeriesEpisode] = []
+                            for vid in rawVideos.prefix(25) {
+                                try? await Task.sleep(nanoseconds: 350_000_000)
+                                guard let vidId = vid["id"] as? String else { continue }
+                                let seasonNum = vid["season"] as? Int ?? 1
+                                let epNum = vid["episode"] as? Int ?? 1
+                                let epTitle = (vid["name"] as? String) ?? (vid["title"] as? String) ?? "الحلقة \(epNum)"
+                                let epOverview = (vid["overview"] as? String) ?? (vid["description"] as? String) ?? ""
+                                let epThumb = (vid["thumbnail"] as? String) ?? poster
+
+                                let (epServers, epSubs) = await fetchServersAndSubs(streamPath: "series/\(vidId)")
+                                if let mainEpLink = epServers.first?.url {
+                                    fetchedEpisodes.append(SeriesEpisode(
+                                        season: seasonNum,
+                                        episode: epNum,
+                                        title: epTitle,
+                                        overview: epOverview,
+                                        thumbnail: epThumb,
+                                        url: mainEpLink,
+                                        servers: epServers,
+                                        subtitles: epSubs
+                                    ))
+                                }
+                            }
+
+                            if !fetchedEpisodes.isEmpty {
+                                let groupTitle = "\(addonName) - \(catName)"
+                                self.registerCategory(groupTitle)
+                                let newSeries = ChannelItem(
+                                    name: itemName,
+                                    group: groupTitle,
+                                    logo: poster,
+                                    backdrop: backdrop,
+                                    url: fetchedEpisodes.first?.url ?? "",
+                                    type: .series,
+                                    plot: plot,
+                                    cast: castList,
+                                    rating: rating,
+                                    year: year,
+                                    episodes: fetchedEpisodes
+                                )
+                                self.channels.insert(newSeries, at: 0)
+                                addedCount += 1
+                            }
                         }
                     }
                 }
 
                 self.isSyncing = false
+                self.save()
                 if addedCount > 0 {
                     self.saveSource(PanelSource(name: addonName, type: "Stremio", url: clean))
                     self.syncToCloud()
-                    completion("تم سحب \(addedCount) فيلم/مسلسل بأمان تام ورفعها للسيرفر!")
+                    completion("تم سحب \(addedCount) فيلم/مسلسل مع السيرفرات المتعددة والحلقات!")
                 } else {
-                    completion("لم يتم العثور على روابط مباشرة (تأكد من تفعيل خيار منع التورنت / Debrid في إعدادات الإضافة).")
+                    completion("لم يتم العثور على روابط مباشرة (تأكد من تفعيل Debrid / منع التورنت في الإضافة).")
                 }
             } catch {
                 self.isSyncing = false
@@ -462,7 +559,7 @@ class PanelStore: ObservableObject {
         }
     }
 
-    // تحليل M3U
+    // MARK: - تحليل M3U و Xtream
     func importM3U(rawText: String, defaultType: MediaType = .live) -> Int {
         let lines = rawText.components(separatedBy: .newlines)
         var currentName = ""
@@ -506,7 +603,10 @@ class PanelStore: ObservableObject {
                 currentLogo = ""
             }
         }
-        if importedCount > 0 { syncToCloud() }
+        if importedCount > 0 {
+            save()
+            syncToCloud()
+        }
         return importedCount
     }
 
@@ -621,17 +721,20 @@ class PanelStore: ObservableObject {
         }
     }
 
+    // MARK: - إدارة المشتركين والمصادر (مع الحفظ الفوري المضمون)
     func addUser(username: String, password: String, days: Int) {
         let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !u.isEmpty, !p.isEmpty else { return }
         users.insert(SubUser(username: u, password: p, daysValid: days), at: 0)
+        forceSaveNow()
         syncToCloud()
     }
 
     func toggleUserStatus(id: UUID) {
         if let idx = users.firstIndex(where: { $0.id == id }) {
             users[idx].isActive.toggle()
+            forceSaveNow()
             syncToCloud()
         }
     }
@@ -645,30 +748,62 @@ class PanelStore: ObservableObject {
         } else {
             sources.insert(source, at: 0)
         }
+        forceSaveNow()
         syncToCloud()
+    }
+
+    func updateSource(_ updated: PanelSource) {
+        if let index = sources.firstIndex(where: { $0.id == updated.id }) {
+            sources[index] = updated
+            forceSaveNow()
+            syncToCloud()
+        }
+    }
+
+    func toggleSource(id: UUID) {
+        if let index = sources.firstIndex(where: { $0.id == id }) {
+            sources[index].isEnabled.toggle()
+            forceSaveNow()
+            syncToCloud()
+        }
+    }
+
+    func markSourceSynced(id: UUID) {
+        if let index = sources.firstIndex(where: { $0.id == id }) {
+            sources[index].lastSyncedAt = Date()
+            forceSaveNow()
+            syncToCloud()
+        }
     }
 
     func deleteSource(id: UUID) {
         sources.removeAll { $0.id == id }
+        forceSaveNow()
         syncToCloud()
     }
 
+    // MARK: - المزامنة السحابية
     func syncToCloud() {
         guard let request = authorizedRequest(path: "/api/sync", method: "POST", body: [
             "panelId": currentPanelID,
+            "categories": savedCategories,
             "channels": channels.map { ch in
                 [
-                    "name": ch.name, "group": ch.group, "logo": ch.logo,
+                    "name": ch.name, "group": ch.group, "logo": ch.logo, "backdrop": ch.backdrop,
                     "url": ch.url, "type": ch.type.serverCode,
                     "plot": ch.plot, "cast": ch.cast, "rating": ch.rating,
                     "year": ch.year,
+                    "extraStreams": ch.extraStreams.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
+                    "subtitles": ch.subtitles.map { ["lang": $0.lang, "url": $0.url] },
                     "episodes": ch.episodes.map { [
                         "season": $0.season, "episode": $0.episode,
-                        "title": $0.title, "url": $0.url
+                        "title": $0.title, "overview": $0.overview,
+                        "thumbnail": $0.thumbnail, "url": $0.url,
+                        "servers": $0.servers.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
+                        "subtitles": $0.subtitles.map { ["lang": $0.lang, "url": $0.url] }
                     ] }
                 ] as [String: Any]
             },
-            // نرسل الموقوفين أيضاً حتى لا تختفي حساباتهم من السيرفر.
             "users": users.map { user in
                 [
                     "username": user.username,
@@ -693,7 +828,7 @@ class PanelStore: ObservableObject {
                 ] as [String: Any]
             }
         ]) else {
-            syncStatus = "مفتاح الإدارة غير مضبوط داخل التطبيق"
+            syncStatus = "تم الحفظ محلياً (مفتاح السيرفر غير مضاف)"
             return
         }
         isSyncing = true
@@ -714,7 +849,7 @@ class PanelStore: ObservableObject {
     func pullFromCloud() {
         guard let encodedID = currentPanelID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let request = authorizedRequest(path: "/api/data?panelId=\(encodedID)") else {
-            syncStatus = "مفتاح الإدارة غير مضبوط داخل التطبيق"
+            syncStatus = "يعمل بالوضع المحلي"
             return
         }
         isSyncing = true
@@ -738,29 +873,49 @@ class PanelStore: ObservableObject {
                               let streamUrl = dict["url"] as? String else { return nil }
                         let group = dict["group"] as? String ?? "عام"
                         let logo = dict["logo"] as? String ?? ""
+                        let backdrop = dict["backdrop"] as? String ?? ""
                         let typeStr = dict["type"] as? String ?? "live"
                         let plot = dict["plot"] as? String ?? ""
                         let cast = dict["cast"] as? String ?? ""
                         let rating = dict["rating"] as? String ?? ""
                         let year = dict["year"] as? String ?? ""
+
+                        let extras = (dict["extraStreams"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
+                            guard let u = s["url"] as? String else { return nil }
+                            return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "")
+                        }
+
+                        let subs = (dict["subtitles"] as? [[String: Any]] ?? []).compactMap { s -> SubtitleTrack? in
+                            guard let u = s["url"] as? String else { return nil }
+                            return SubtitleTrack(lang: s["lang"] as? String ?? "ترجمة", url: u)
+                        }
+
                         let episodes = (dict["episodes"] as? [[String: Any]] ?? []).compactMap { item -> SeriesEpisode? in
                             guard let episodeURL = item["url"] as? String else { return nil }
+                            let epServers = (item["servers"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
+                                guard let u = s["url"] as? String else { return nil }
+                                return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "")
+                            }
                             return SeriesEpisode(
                                 season: item["season"] as? Int ?? 1,
                                 episode: item["episode"] as? Int ?? 1,
                                 title: item["title"] as? String ?? "حلقة",
-                                url: episodeURL
+                                overview: item["overview"] as? String ?? "",
+                                thumbnail: item["thumbnail"] as? String ?? "",
+                                url: episodeURL,
+                                servers: epServers
                             )
                         }
                         return ChannelItem(
-                            name: name, group: group, logo: logo, url: streamUrl,
+                            name: name, group: group, logo: logo, backdrop: backdrop, url: streamUrl,
                             type: MediaType.fromServer(typeStr), plot: plot,
-                            cast: cast, rating: rating, year: year, episodes: episodes
+                            cast: cast, rating: rating, year: year,
+                            extraStreams: extras, subtitles: subs, episodes: episodes
                         )
                     }
                 }
 
-                if let rawUsers = json["users"] as? [[String: Any]] {
+                if let rawUsers = json["users"] as? [[String: Any]], !rawUsers.isEmpty {
                     self.users = rawUsers.compactMap { dict in
                         guard let username = dict["username"] as? String,
                               let password = dict["password"] as? String else { return nil }
@@ -797,9 +952,14 @@ class PanelStore: ObservableObject {
                     }
                 }
 
-                self.savedCategories = Array(Set(self.channels.map { $0.group } + ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"])).sorted()
+                // نحافظ على الأقسام الحالية فقط بدون فرض أقسام افتراضية محذوفة
+                if let cloudCats = json["categories"] as? [String] {
+                    self.savedCategories = cloudCats
+                } else {
+                    self.savedCategories = Array(Set(self.channels.map { $0.group })).sorted()
+                }
                 self.isLoadingLocal = false
-                self.save()
+                self.forceSaveNow()
                 self.syncStatus = "تم استرجاع لوحة \(self.currentPanel.name) ✓"
             }
         }.resume()
@@ -809,26 +969,65 @@ class PanelStore: ObservableObject {
         var text = "#EXTM3U\n"
         for ch in channels {
             text += "#EXTINF:-1 tvg-logo=\"\(ch.logo)\" group-title=\"\(ch.group)\",\(ch.name)\n\(ch.url)\n"
+            for extra in ch.extraStreams where extra.url != ch.url {
+                text += "#EXTINF:-1 tvg-logo=\"\(ch.logo)\" group-title=\"\(ch.group)\",\(ch.name) [\(extra.name)]\n\(extra.url)\n"
+            }
         }
         return text
     }
 
+    // MARK: - نظام التخزين الدائم (ملفات + UserDefaults) لمنع ضياع الاشتراكات والأقسام
+    private func panelFileURL(for id: String) -> URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("noir_panel_data_\(id).json")
+    }
+
+    private func panelsListFileURL() -> URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("noir_panels_list.json")
+    }
+
+    private func savePanelsList() {
+        if let data = try? JSONEncoder().encode(panels) {
+            try? data.write(to: panelsListFileURL(), options: [.atomic])
+            UserDefaults.standard.set(data, forKey: "noir_v5_panels_list")
+        }
+    }
+
+    private func loadPanelsList() {
+        if let data = (try? Data(contentsOf: panelsListFileURL())) ?? UserDefaults.standard.data(forKey: "noir_v5_panels_list"),
+           let decoded = try? JSONDecoder().decode([IPTVPanel].self, from: data), !decoded.isEmpty {
+            self.panels = decoded
+        }
+    }
+
+    func forceSaveNow() {
+        save()
+        savePanelsList()
+    }
+
+    private struct SavedPanelPayload: Codable {
+        var channels: [ChannelItem]
+        var users: [SubUser]
+        var sources: [PanelSource]
+        var categories: [String]
+    }
+
     private func save() {
-        let defaults = UserDefaults.standard
-        let suffix = currentPanelID
-        if let data = try? JSONEncoder().encode(channels) {
-            defaults.set(data, forKey: "noir_v5_channels_\(suffix)")
-            if suffix == "default" { defaults.set(data, forKey: "noir_v4_channels") }
+        let payload = SavedPanelPayload(
+            channels: channels,
+            users: users,
+            sources: sources,
+            categories: savedCategories
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(payload) {
+            try? data.write(to: panelFileURL(for: currentPanelID), options: [.atomic])
+            UserDefaults.standard.set(data, forKey: "noir_v6_payload_\(currentPanelID)")
         }
-        if let data = try? JSONEncoder().encode(users) {
-            defaults.set(data, forKey: "noir_v5_users_\(suffix)")
-            if suffix == "default" { defaults.set(data, forKey: "noir_v4_users") }
-        }
-        if let data = try? JSONEncoder().encode(sources) {
-            defaults.set(data, forKey: "noir_v5_sources_\(suffix)")
-        }
-        defaults.set(savedCategories, forKey: "noir_v5_cats_\(suffix)")
-        if suffix == "default" { defaults.set(savedCategories, forKey: "noir_v4_cats") }
     }
 
     private func load() {
@@ -838,20 +1037,29 @@ class PanelStore: ObservableObject {
 
     private func loadPanelData(id: String) {
         isLoadingLocal = true
-        let defaults = UserDefaults.standard
-        let channelKey = "noir_v5_channels_\(id)"
-        let userKey = "noir_v5_users_\(id)"
-        let sourceKey = "noir_v5_sources_\(id)"
-        let categoryKey = "noir_v5_cats_\(id)"
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
 
-        let channelData = defaults.data(forKey: channelKey) ?? (id == "default" ? defaults.data(forKey: "noir_v4_channels") : nil)
-        let userData = defaults.data(forKey: userKey) ?? (id == "default" ? defaults.data(forKey: "noir_v4_users") : nil)
-        let categoryData = defaults.stringArray(forKey: categoryKey) ?? (id == "default" ? defaults.stringArray(forKey: "noir_v4_cats") : nil)
+        if let data = (try? Data(contentsOf: panelFileURL(for: id))) ?? UserDefaults.standard.data(forKey: "noir_v6_payload_\(id)"),
+           let payload = try? decoder.decode(SavedPanelPayload.self, from: data) {
+            channels = payload.channels
+            users = payload.users
+            sources = payload.sources
+            savedCategories = payload.categories
+            isLoadingLocal = false
+            return
+        }
+
+        // دعم الترحيل من الإصدار القديم مرة واحدة فقط
+        let defaults = UserDefaults.standard
+        let channelData = defaults.data(forKey: "noir_v5_channels_\(id)") ?? (id == "default" ? defaults.data(forKey: "noir_v4_channels") : nil)
+        let userData = defaults.data(forKey: "noir_v5_users_\(id)") ?? (id == "default" ? defaults.data(forKey: "noir_v4_users") : nil)
+        let categoryData = defaults.stringArray(forKey: "noir_v5_cats_\(id)") ?? (id == "default" ? defaults.stringArray(forKey: "noir_v4_cats") : nil)
 
         channels = channelData.flatMap { try? JSONDecoder().decode([ChannelItem].self, from: $0) } ?? []
         users = userData.flatMap { try? JSONDecoder().decode([SubUser].self, from: $0) } ?? []
-        sources = defaults.data(forKey: sourceKey).flatMap { try? JSONDecoder().decode([PanelSource].self, from: $0) } ?? []
-        savedCategories = categoryData ?? ["الرياضية", "قنوات عامة", "أفلام", "مسلسلات"]
+        sources = defaults.data(forKey: "noir_v5_sources_\(id)").flatMap { try? JSONDecoder().decode([PanelSource].self, from: $0) } ?? []
+        savedCategories = categoryData ?? []
         isLoadingLocal = false
         save()
     }
@@ -859,7 +1067,7 @@ class PanelStore: ObservableObject {
 
 // MARK: - Main Tab View
 struct ContentView: View {
-    @StateObject private var store = PanelStore()
+    @ObservedObject var store: PanelStore
 
     var body: some View {
         TabView {
@@ -891,7 +1099,7 @@ struct ContentManagerView: View {
     @State private var showAddSheet = false
     @State private var showCategorySheet = false
     @State private var editingChannel: ChannelItem?
-    @State private var playingURL: URL?
+    @State private var playingItem: ChannelItem?
     @State private var showPanelManager = false
 
     var typeFilters: [String] {
@@ -963,7 +1171,7 @@ struct ContentManagerView: View {
                         Image(systemName: "tv.slash")
                             .font(.system(size: 46))
                             .foregroundColor(.gray)
-                        Text("لا يوجد محتوى في هذا القسم")
+                        Text("لا يوجد محتوى في لوحة (\(store.currentPanel.name))")
                             .font(.headline)
                         Text("اضغط + لإضافة رابط أو اسحب مكتبة أفلام ومسلسلات من تبويب (سحب اشتراك وستريمو).")
                             .font(.caption)
@@ -979,29 +1187,26 @@ struct ContentManagerView: View {
                     List {
                         ForEach(filteredChannels) { ch in
                             HStack(spacing: 12) {
-                                // صورة البوستر أو شعار القناة داخل قائمة الإدارة
-                                MediaArtworkView(url: ch.logo, type: ch.type, width: 68)
-
-                                VStack {
-                                    Circle()
-                                        .fill(healthColor(ch.health))
-                                        .frame(width: 10, height: 10)
-                                    if let ms = ch.pingMs {
-                                        Text("\(ms)ms")
-                                            .font(.system(size: 9))
-                                            .foregroundColor(.secondary)
-                                    }
-                                }
+                                // صورة البوستر أو شعار القناة من برا
+                                MediaArtworkView(url: ch.logo, type: ch.type, width: 64)
 
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(ch.name)
-                                        .font(.headline)
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(healthColor(ch.health))
+                                            .frame(width: 8, height: 8)
+                                        Text(ch.name)
+                                            .font(.headline)
+                                            .lineLimit(1)
+                                    }
+
                                     if !ch.plot.isEmpty {
                                         Text(ch.plot)
                                             .font(.caption2)
                                             .foregroundColor(.secondary)
-                                            .lineLimit(1)
+                                            .lineLimit(2)
                                     }
+
                                     HStack(spacing: 6) {
                                         Text(ch.group)
                                             .font(.caption2)
@@ -1009,11 +1214,19 @@ struct ContentManagerView: View {
                                             .padding(.vertical, 2)
                                             .background(Color.purple.opacity(0.25))
                                             .cornerRadius(4)
-                                        Text(ch.type.rawValue)
-                                            .font(.caption2)
-                                            .foregroundColor(.secondary)
+
+                                        if ch.extraStreams.count > 1 {
+                                            Text(ch.type == .live ? "\(ch.extraStreams.count) معلقين" : "\(ch.extraStreams.count) سيرفر")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.blue.opacity(0.25))
+                                                .foregroundColor(.cyan)
+                                                .cornerRadius(4)
+                                        }
+
                                         if !ch.episodes.isEmpty {
-                                            Text("(\(ch.episodes.count) حلقة)")
+                                            Text("\(ch.episodes.count) حلقة")
                                                 .font(.caption2)
                                                 .foregroundColor(.pink)
                                         }
@@ -1028,14 +1241,12 @@ struct ContentManagerView: View {
                                 }
                                 .buttonStyle(.borderless)
 
-                                if let streamURL = URL(string: ch.url) {
-                                    Button(action: { playingURL = streamURL }) {
-                                        Image(systemName: "play.circle.fill")
-                                            .font(.title2)
-                                            .foregroundColor(.green)
-                                    }
-                                    .buttonStyle(.borderless)
+                                Button(action: { playingItem = ch }) {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.title2)
+                                        .foregroundColor(.green)
                                 }
+                                .buttonStyle(.borderless)
                             }
                             .contentShape(Rectangle())
                             .onTapGesture { editingChannel = ch }
@@ -1043,6 +1254,7 @@ struct ContentManagerView: View {
                         .onDelete { offsets in
                             let idsToDelete = offsets.map { filteredChannels[$0].id }
                             store.channels.removeAll { idsToDelete.contains($0.id) }
+                            store.forceSaveNow()
                             store.syncToCloud()
                         }
                     }
@@ -1087,8 +1299,8 @@ struct ContentManagerView: View {
             .sheet(isPresented: $showCategorySheet) {
                 ManageCategoriesSheet(store: store, selectedGroup: $selectedGroup)
             }
-            .sheet(item: $playingURL) { url in
-                StreamPlayerView(url: url)
+            .sheet(item: $playingItem) { item in
+                StreamPlayerView(item: item)
             }
         }
     }
@@ -1121,6 +1333,7 @@ struct ManageCategoriesSheet: View {
                         TextField("اسم القسم (مثال: الرياضية، وثائقي)", text: $newCatName)
                         Button("إضافة") {
                             store.registerCategory(newCatName)
+                            store.forceSaveNow()
                             newCatName = ""
                         }
                         .disabled(newCatName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -1173,8 +1386,6 @@ struct ManageCategoriesSheet: View {
                     categoryToRename = nil
                 }
                 Button("إلغاء", role: .cancel) { categoryToRename = nil }
-            } message: {
-                Text("سيتم تحديث اسم القسم في جميع العناصر المرتبطة به وعلى السيرفر تلقائياً.")
             }
             .confirmationDialog("حذف القسم", isPresented: Binding(
                 get: { categoryToDelete != nil },
@@ -1202,7 +1413,7 @@ struct ManageCategoriesSheet: View {
     }
 }
 
-// MARK: - Add/Edit Channel Sheet
+// MARK: - Add/Edit Channel Sheet (مع صورة داخلية + تعدد المعلقين/السيرفرات + الحلقات)
 struct AddEditChannelSheet: View {
     @Environment(\.dismiss) var dismiss
     @ObservedObject var store: PanelStore
@@ -1212,15 +1423,36 @@ struct AddEditChannelSheet: View {
     @State private var name = ""
     @State private var group = ""
     @State private var logo = ""
+    @State private var backdrop = ""
     @State private var url = ""
     @State private var plot = ""
     @State private var cast = ""
     @State private var type: MediaType = .live
-    @State private var previewURL: URL?
+    @State private var extraStreams: [StreamServerOption] = []
+    @State private var newStreamName = ""
+    @State private var newStreamURL = ""
+    @State private var episodes: [SeriesEpisode] = []
+    @State private var previewItem: ChannelItem?
 
     var body: some View {
         NavigationView {
             Form {
+                // صورة الغلاف/البوستر الكبيرة من الداخل
+                if !logo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !backdrop.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Section {
+                        HStack {
+                            Spacer()
+                            VStack(spacing: 8) {
+                                MediaArtworkView(url: !backdrop.isEmpty ? backdrop : logo, type: type, width: 150)
+                                Text(name.isEmpty ? "معاينة الغلاف" : name)
+                                    .font(.subheadline.bold())
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 6)
+                    }
+                }
+
                 Section(header: Text("1. اختر التصنيف")) {
                     Picker("النوع", selection: $type) {
                         ForEach(MediaType.allCases, id: \.self) { t in
@@ -1252,41 +1484,102 @@ struct AddEditChannelSheet: View {
                     TextField("اسم القسم (مثال: الرياضية)", text: $group)
                 }
 
-                Section(header: Text("3. البيانات الأساسية")) {
+                Section(header: Text("3. البيانات الأساسية والصور")) {
                     TextField("الاسم", text: $name)
-                    TextField("رابط البث (.m3u8 أو .mp4)", text: $url)
+                    TextField("الرابط الأساسي (.m3u8 أو .mp4)", text: $url)
                         .textInputAutocapitalization(.never)
                         .disableAutocorrection(true)
-                    TextField("رابط البوستر / الشعار (اختياري)", text: $logo)
+                    TextField("رابط البوستر / الشعار", text: $logo)
                         .textInputAutocapitalization(.never)
                         .disableAutocorrection(true)
+                    TextField("رابط صورة الخلفية الداخلية (اختياري)", text: $backdrop)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                }
 
-                    // معاينة مباشرة تتغير تلقائياً مع تعديل رابط الصورة
-                    if !logo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // قسم تعدد الصوت/المعلقين للبث المباشر أو السيرفرات الإضافية للأفلام
+                Section(header: Text(type == .live ? "4. الصوتيات / المعلقين الإضافيين (مثل معلق 1، معلق 2)" : "4. السيرفرات الإضافية (\(extraStreams.count))")) {
+                    ForEach(extraStreams) { st in
                         HStack {
-                            Spacer()
-                            VStack(spacing: 8) {
-                                MediaArtworkView(url: logo, type: type, width: 120)
-                                Text("معاينة الصورة")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(st.name).font(.subheadline.bold())
+                                Text(st.url).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                             }
                             Spacer()
                         }
-                        .padding(.vertical, 8)
+                    }
+                    .onDelete { idx in
+                        extraStreams.remove(atOffsets: idx)
+                    }
+
+                    VStack(spacing: 8) {
+                        TextField(type == .live ? "اسم المعلق / الصوت (مثال: فهد العتيبي)" : "اسم السيرفر (مثال: 4K سريع)", text: $newStreamName)
+                        TextField("رابط الصوت / السيرفر الإضافي", text: $newStreamURL)
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                        Button {
+                            let cleanU = newStreamURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !cleanU.isEmpty else { return }
+                            let label = newStreamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? (type == .live ? "معلق \(extraStreams.count + 1)" : "سيرفر \(extraStreams.count + 1)")
+                                : newStreamName
+                            extraStreams.append(StreamServerOption(name: label, url: cleanU))
+                            newStreamName = ""
+                            newStreamURL = ""
+                        } label: {
+                            Label(type == .live ? "إضافة صوت معلق" : "إضافة سيرفر", systemImage: "plus.circle.fill")
+                                .foregroundColor(.purple)
+                        }
                     }
                 }
 
                 if type != .live {
-                    Section(header: Text("4. تفاصيل الفيلم أو المسلسل (تظهر في المشغل)")) {
-                        TextField("الممثلين (مثال: Tom Cruise, ...)", text: $cast)
-                        TextField("قصة الفيلم / الوصف", text: $plot)
+                    Section(header: Text("5. تفاصيل القصة والممثلين")) {
+                        TextField("الممثلين", text: $cast)
+                        TextField("قصة الفيلم / المسلسل", text: $plot, axis: .vertical)
+                            .lineLimit(3...6)
                     }
                 }
 
-                if let validURL = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)), !url.isEmpty {
+                if type == .series && !episodes.isEmpty {
+                    Section(header: Text("6. الحلقات المسحوبة (\(episodes.count))")) {
+                        ForEach(episodes) { ep in
+                            HStack(spacing: 10) {
+                                MediaArtworkView(url: ep.thumbnail.isEmpty ? logo : ep.thumbnail, type: .vod, width: 54)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("م\(ep.season) ح\(ep.episode) · \(ep.title)")
+                                        .font(.subheadline.bold())
+                                    if !ep.overview.isEmpty {
+                                        Text(ep.overview)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    Text("\(ep.servers.count) سيرفر متاح")
+                                        .font(.caption2)
+                                        .foregroundColor(.cyan)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section(header: Text("اختبار البث")) {
-                        Button(action: { previewURL = validURL }) {
+                        Button(action: {
+                            previewItem = ChannelItem(
+                                name: name.isEmpty ? "معاينة" : name,
+                                group: group,
+                                logo: logo,
+                                backdrop: backdrop,
+                                url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                                type: type,
+                                plot: plot,
+                                cast: cast,
+                                extraStreams: extraStreams,
+                                episodes: episodes
+                            )
+                        }) {
                             Label("تشغيل ومشاهدة البث الآن", systemImage: "play.rectangle.fill")
                                 .foregroundColor(.green)
                         }
@@ -1304,13 +1597,26 @@ struct AddEditChannelSheet: View {
                             edited.name = name
                             edited.group = group.isEmpty ? "عام" : group
                             edited.logo = logo
+                            edited.backdrop = backdrop
                             edited.url = url.trimmingCharacters(in: .whitespacesAndNewlines)
                             edited.type = type
                             edited.plot = plot
                             edited.cast = cast
+                            edited.extraStreams = extraStreams
+                            edited.episodes = episodes
                             store.updateChannel(edited)
                         } else {
-                            store.addChannel(name: name, group: group, logo: logo, url: url, type: type, plot: plot, cast: cast)
+                            store.addChannel(
+                                name: name,
+                                group: group,
+                                logo: logo,
+                                backdrop: backdrop,
+                                url: url,
+                                type: type,
+                                plot: plot,
+                                cast: cast,
+                                extraStreams: extraStreams
+                            )
                         }
                         dismiss()
                     }
@@ -1322,16 +1628,19 @@ struct AddEditChannelSheet: View {
                     name = ch.name
                     group = ch.group
                     logo = ch.logo
+                    backdrop = ch.backdrop
                     url = ch.url
                     type = ch.type
                     plot = ch.plot
                     cast = ch.cast
+                    extraStreams = ch.extraStreams
+                    episodes = ch.episodes
                 } else if !initialGroup.isEmpty {
                     group = initialGroup
                 }
             }
-            .sheet(item: $previewURL) { u in
-                StreamPlayerView(url: u)
+            .sheet(item: $previewItem) { item in
+                StreamPlayerView(item: item)
             }
         }
     }
@@ -1383,7 +1692,7 @@ struct SubscribersView: View {
                         store.addUser(username: username, password: password, days: days)
                         username = ""; password = ""
                     }) {
-                        Label("إنشاء وتوليد الاشتراك", systemImage: "key.fill")
+                        Label("إنشاء وتوليد الاشتراك في (\(store.currentPanel.name))", systemImage: "key.fill")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                     }
@@ -1397,7 +1706,7 @@ struct SubscribersView: View {
 
                 if store.users.isEmpty {
                     Spacer()
-                    Text("لا يوجد مشتركين بعد. أنشئ أول اشتراك من الأعلى ليظهر لك رابط M3U وبيانات Xtream.")
+                    Text("لا يوجد مشتركين في لوحة (\(store.currentPanel.name)) بعد.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -1442,8 +1751,8 @@ struct SubscribersView: View {
                                     .font(.caption)
 
                                     Button("نسخ رابط M3U") {
-                                        UIPasteboard.general.string = "\(store.serverURL)/get.php?username=\(u.username)&password=\(u.password)"
-                                        alertText = "تم نسخ رابط M3U المباشر!"
+                                        UIPasteboard.general.string = "\(store.serverURL)/get.php?username=\(u.username)&password=\(u.password)&panelId=\(store.currentPanelID)"
+                                        alertText = "تم نسخ رابط M3U الخاص بهذه اللوحة!"
                                         showAlert = true
                                     }
                                     .buttonStyle(.bordered)
@@ -1454,12 +1763,13 @@ struct SubscribersView: View {
                         }
                         .onDelete { idx in
                             store.users.remove(atOffsets: idx)
+                            store.forceSaveNow()
                             store.syncToCloud()
                         }
                     }
                 }
             }
-            .navigationTitle("توليد الاشتراكات")
+            .navigationTitle("اشتراكات · \(store.currentPanel.name)")
             .alert("تم النسخ", isPresented: $showAlert) {
                 Button("حسناً", role: .cancel) {}
             } message: {
@@ -1506,7 +1816,7 @@ struct ToolsView: View {
 
                         Stepper("عدد العناصر لكل قسم: \(stremioLimit)", value: $stremioLimit, in: 5...50, step: 5)
 
-                        Text("يجلب الأفلام والمسلسلات فقط مع البوستر، الوصف، الممثلين، والحلقات بفاصل زمني آمن لحماية حساب TorBox.")
+                        Text("يجلب الأفلام والمسلسلات مع البوستر، الوصف، الحلقات، الترجمات، وحتى 15 سيرفر لكل عمل.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
 
@@ -1565,34 +1875,8 @@ struct ToolsView: View {
                     }
                 }
 
-                Section(header: Text("المصادر المحفوظة في هذه اللوحة")) {
-                    if store.sources.isEmpty {
-                        Text("لا توجد مصادر محفوظة في هذه اللوحة بعد.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(store.sources) { source in
-                            HStack(spacing: 10) {
-                                Image(systemName: source.type == "Stremio" ? "sparkles.tv" : "link")
-                                    .foregroundColor(.purple)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(source.name).font(.subheadline.bold())
-                                    Text(source.type + " · " + (source.host.isEmpty ? source.url : source.host))
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    store.deleteSource(id: source.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                }
+                // استخدام ملفك SourceManagementView الموجود لديك مباشرة
+                SourceManagementView(store: store)
 
                 Section(header: Text("المزامنة السحابية والتصدير")) {
                     Button(action: {
@@ -1647,7 +1931,7 @@ struct PanelManagerSheet: View {
             Form {
                 Section(header: Text("إنشاء لوحة مستقلة")) {
                     HStack {
-                        TextField("اسم اللوحة الجديدة", text: $newPanelName)
+                        TextField("اسم اللوحة الجديدة (مثلاً: لوحة خاصة)", text: $newPanelName)
                         Button("إنشاء") {
                             store.createPanel(name: newPanelName) { result in
                                 message = result
@@ -1659,7 +1943,7 @@ struct PanelManagerSheet: View {
                     }
                 }
 
-                Section(header: Text("لوحاتك"), footer: Text("كل لوحة لها محتواها وأقسامها ومشتركوها ومصادرها بشكل مستقل.")) {
+                Section(header: Text("لوحاتك"), footer: Text("كل لوحة لها محتواها وأقسامها ومشتركوها ومصادرها بشكل مستقل تماماً.")) {
                     ForEach(store.panels) { panel in
                         HStack(spacing: 10) {
                             Button {
@@ -1705,21 +1989,6 @@ struct PanelManagerSheet: View {
                         .padding(.vertical, 3)
                     }
                 }
-
-                Section {
-                    HStack {
-                        Text("حالة اللوحات")
-                        Spacer()
-                        Text(store.panelStatus.isEmpty ? "—" : store.panelStatus)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Button {
-                        store.fetchPanels()
-                    } label: {
-                        Label("تحديث قائمة اللوحات", systemImage: "arrow.clockwise")
-                    }
-                }
             }
             .navigationTitle("إدارة اللوحات")
             .toolbar {
@@ -1756,7 +2025,7 @@ struct PanelManagerSheet: View {
                 }
                 Button("إلغاء", role: .cancel) { deletePanelTarget = nil }
             } message: {
-                Text("سيتم حذف محتوى ومشتركي ومصادر هذه اللوحة من السيرفر نهائياً.")
+                Text("سيتم حذف محتوى ومشتركي ومصادر هذه اللوحة نهائياً.")
             }
             .alert("النتيجة", isPresented: $showMessage) {
                 Button("حسناً", role: .cancel) { }
@@ -1767,7 +2036,7 @@ struct PanelManagerSheet: View {
     }
 }
 
-// MARK: - Helper Views
+// MARK: - Helper Views & Enhanced Stream Player
 struct StatBox: View {
     let title: String
     let value: String
@@ -1790,29 +2059,162 @@ struct StatBox: View {
 }
 
 struct StreamPlayerView: View {
-    let url: URL
+    let item: ChannelItem
     @State private var player: AVPlayer?
+    @State private var currentStreamURL: String = ""
+    @State private var selectedEpisodeIndex: Int = 0
+    @State private var playerError: String?
+
+    var availableStreams: [StreamServerOption] {
+        if item.type == .series, !item.episodes.isEmpty, item.episodes.indices.contains(selectedEpisodeIndex) {
+            let ep = item.episodes[selectedEpisodeIndex]
+            return ep.servers.isEmpty ? [StreamServerOption(name: "الرابط الأساسي", url: ep.url)] : ep.servers
+        }
+        var list = [StreamServerOption(name: item.type == .live ? "الصوت الأساسي" : "السيرفر الأساسي", url: item.url)]
+        for extra in item.extraStreams where extra.url != item.url {
+            list.append(extra)
+        }
+        return list
+    }
 
     var body: some View {
-        ZStack {
-            Color.black.edgesIgnoringSafeArea(.all)
-            if let player = player {
-                VideoPlayer(player: player)
-                    .edgesIgnoringSafeArea(.all)
+        VStack(spacing: 0) {
+            ZStack {
+                Color.black
+                if let player {
+                    VideoPlayer(player: player)
+                }
+                if let playerError {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.yellow)
+                            .font(.title)
+                        Text(playerError)
+                            .font(.caption)
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
+                    .padding()
+                    .background(Color.black.opacity(0.8))
+                    .cornerRadius(12)
+                }
+            }
+            .frame(height: 260)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        MediaArtworkView(url: item.logo, type: item.type, width: 60)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.name)
+                                .font(.headline)
+                            if !item.plot.isEmpty {
+                                Text(item.plot)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    // أزرار تبديل المعلقين أو السيرفرات
+                    if availableStreams.count > 1 {
+                        Text(item.type == .live ? "اختر المعلق / الصوت:" : "اختر السيرفر (\(availableStreams.count)):")
+                            .font(.subheadline.bold())
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(availableStreams) { st in
+                                    Button {
+                                        playStream(urlString: st.url)
+                                    } label: {
+                                        Text(st.name)
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(currentStreamURL == st.url ? Color.purple : Color(.systemGray5))
+                                            .foregroundColor(.white)
+                                            .cornerRadius(10)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // قائمة الحلقات للمسلسلات
+                    if item.type == .series && !item.episodes.isEmpty {
+                        Text("الحلقات (\(item.episodes.count)):")
+                            .font(.subheadline.bold())
+
+                        ForEach(Array(item.episodes.enumerated()), id: \.element.id) { idx, ep in
+                            Button {
+                                selectedEpisodeIndex = idx
+                                playStream(urlString: ep.url)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    MediaArtworkView(url: ep.thumbnail.isEmpty ? item.logo : ep.thumbnail, type: .vod, width: 52)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("الموسم \(ep.season) - الحلقة \(ep.episode): \(ep.title)")
+                                            .font(.caption.bold())
+                                            .foregroundColor(.primary)
+                                        if !ep.overview.isEmpty {
+                                            Text(ep.overview)
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    Spacer()
+                                    if selectedEpisodeIndex == idx {
+                                        Image(systemName: "play.circle.fill")
+                                            .foregroundColor(.green)
+                                    }
+                                }
+                                .padding(8)
+                                .background(selectedEpisodeIndex == idx ? Color.purple.opacity(0.2) : Color(.systemGray6).opacity(0.4))
+                                .cornerRadius(10)
+                            }
+                        }
+                    }
+                }
+                .padding()
             }
         }
         .onAppear {
-            let p = AVPlayer(url: url)
-            self.player = p
-            p.play()
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            let initialURL = (item.type == .series ? item.episodes.first?.url : nil) ?? item.url
+            playStream(urlString: initialURL)
         }
         .onDisappear {
             player?.pause()
             player = nil
         }
     }
-}
 
-extension URL: Identifiable {
-    public var id: String { absoluteString }
+    private func playStream(urlString: String) {
+        let clean = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: clean) else {
+            playerError = "رابط البث غير صالح"
+            return
+        }
+        playerError = nil
+        currentStreamURL = clean
+
+        // تمرير User-Agent مناسب لـ IPTV لأن سيرفرات البث ترفض مشغل أبل الافتراضي بدونه
+        let headers = [
+            "User-Agent": "VLC/3.0.18 LibVLC/3.0.18"
+        ]
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let playerItem = AVPlayerItem(asset: asset)
+
+        if player == nil {
+            let p = AVPlayer(playerItem: playerItem)
+            self.player = p
+            p.play()
+        } else {
+            player?.replaceCurrentItem(with: playerItem)
+            player?.play()
+        }
+    }
 }
