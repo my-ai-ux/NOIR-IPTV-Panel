@@ -137,7 +137,7 @@ class PanelStore: ObservableObject {
 
     private var isLoadingLocal = false
     let serverURL = "https://noir-server.mkdos101.workers.dev"
-    let adminKey = "ADD_YOUR_ROTATED_ADMIN_KEY_HERE"
+    let adminKey = "NoirServer_2026_Key"
 
     init() {
         loadPanelsList()
