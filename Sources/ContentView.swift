@@ -100,6 +100,20 @@ struct ChannelItem: Identifiable, Codable, Equatable {
         case extraStreams, subtitles, episodes, audioTrackNames, audioOnly
     }
 
+    init(
+        id: UUID = UUID(), name: String, group: String, logo: String, backdrop: String = "",
+        url: String, type: MediaType = .live, health: StreamHealth = .unknown, pingMs: Int? = nil,
+        plot: String = "", cast: String = "", rating: String = "", year: String = "",
+        extraStreams: [StreamServerOption] = [], subtitles: [SubtitleTrack] = [],
+        episodes: [SeriesEpisode] = [], audioTrackNames: [String] = [], audioOnly: Bool = false
+    ) {
+        self.id = id; self.name = name; self.group = group; self.logo = logo; self.backdrop = backdrop
+        self.url = url; self.type = type; self.health = health; self.pingMs = pingMs
+        self.plot = plot; self.cast = cast; self.rating = rating; self.year = year
+        self.extraStreams = extraStreams; self.subtitles = subtitles; self.episodes = episodes
+        self.audioTrackNames = audioTrackNames; self.audioOnly = audioOnly
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
