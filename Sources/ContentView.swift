@@ -1814,7 +1814,7 @@ struct SubscribersView: View {
                                 HStack(spacing: 8) {
                                     Button("نسخ Xtream") {
                                         UIPasteboard.general.string = """
-                                        Host: \(store.serverURL)
+                                        Host: \(store.serverURL)?panelId=\(store.currentPanelID)
                                         Username: \(u.username)
                                         Password: \(u.password)
                                         """
