@@ -18,6 +18,7 @@ struct NOIRPanelApp: App {
             }
         }
     }
+
 }
 
 // MARK: - Models
@@ -2124,6 +2125,9 @@ struct StreamPlayerView: View {
     @State private var currentStreamURL: String = ""
     @State private var selectedEpisodeIndex: Int = 0
     @State private var playerError: String?
+    @State private var isAudioOnly = false
+    @State private var audioTrackOptions: [AVMediaSelectionOption] = []
+    @State private var selectedAudioIndex = 0
 
     var availableStreams: [StreamServerOption] {
         if item.type == .series, !item.episodes.isEmpty, item.episodes.indices.contains(selectedEpisodeIndex) {
@@ -2142,7 +2146,15 @@ struct StreamPlayerView: View {
             ZStack {
                 Color.black
                 if let player {
-                    VideoPlayer(player: player)
+                    if isAudioOnly || item.audioOnly {
+                        VStack(spacing: 12) {
+                            MediaArtworkView(url: item.logo, type: item.type, width: 112)
+                            Text("تشغيل صوت فقط").font(.headline).foregroundColor(.white)
+                            Text(item.name).font(.caption).foregroundColor(.white.opacity(0.75))
+                        }
+                    } else {
+                        VideoPlayer(player: player)
+                    }
                 }
                 if let playerError {
                     VStack(spacing: 8) {
@@ -2173,6 +2185,26 @@ struct StreamPlayerView: View {
                                 Text(item.plot)
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    if item.type == .live {
+                        Toggle("صوت فقط لهذا التشغيل", isOn: $isAudioOnly)
+                            .tint(.purple)
+                        if !audioTrackOptions.isEmpty {
+                            Text("مسار الصوت")
+                                .font(.subheadline.bold())
+                            Picker("مسار الصوت", selection: $selectedAudioIndex) {
+                                ForEach(audioTrackOptions.indices, id: \\.self) { index in
+                                    Text(index < item.audioTrackNames.count && !item.audioTrackNames[index].isEmpty
+                                         ? item.audioTrackNames[index]
+                                         : (audioTrackOptions[index].displayName.isEmpty ? "مسار الصوت \\(index + 1)" : audioTrackOptions[index].displayName))
+                                        .tag(index)
+                                }
+                            }
+                            .onChange(of: selectedAudioIndex) { _, newValue in
+                                selectAudioTrack(at: newValue)
                             }
                         }
                     }
@@ -2243,6 +2275,7 @@ struct StreamPlayerView: View {
         .onAppear {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
+            isAudioOnly = item.audioOnly
             let initialURL = (item.type == .series ? item.episodes.first?.url : nil) ?? item.url
             playStream(urlString: initialURL)
         }
@@ -2267,6 +2300,20 @@ struct StreamPlayerView: View {
         ]
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let playerItem = AVPlayerItem(asset: asset)
+        Task {
+            do {
+                let group = try await asset.loadMediaSelectionGroup(for: .audible)
+                await MainActor.run {
+                    self.audioTrackOptions = group?.options ?? []
+                    self.selectedAudioIndex = 0
+                    if let group, let first = group.options.first {
+                        playerItem.select(first, in: group)
+                    }
+                }
+            } catch {
+                await MainActor.run { self.audioTrackOptions = [] }
+            }
+        }
 
         if player == nil {
             let p = AVPlayer(playerItem: playerItem)
@@ -2277,4 +2324,11 @@ struct StreamPlayerView: View {
             player?.play()
         }
     }
+    private func selectAudioTrack(at index: Int) {
+        guard let currentItem = player?.currentItem,
+              let group = currentItem.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
+              audioTrackOptions.indices.contains(index) else { return }
+        currentItem.select(audioTrackOptions[index], in: group)
+    }
+
 }
