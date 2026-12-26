@@ -92,6 +92,35 @@ struct ChannelItem: Identifiable, Codable, Equatable {
     var extraStreams: [StreamServerOption] = [] // للمعلقين الإضافيين في البث أو السيرفرات الإضافية للأفلام
     var subtitles: [SubtitleTrack] = []
     var episodes: [SeriesEpisode] = []
+    var audioTrackNames: [String] = []
+    var audioOnly: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, group, logo, backdrop, url, type, health, pingMs, plot, cast, rating, year
+        case extraStreams, subtitles, episodes, audioTrackNames, audioOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? "عام"
+        logo = try c.decodeIfPresent(String.self, forKey: .logo) ?? ""
+        backdrop = try c.decodeIfPresent(String.self, forKey: .backdrop) ?? ""
+        url = try c.decode(String.self, forKey: .url)
+        type = try c.decodeIfPresent(MediaType.self, forKey: .type) ?? .live
+        health = try c.decodeIfPresent(StreamHealth.self, forKey: .health) ?? .unknown
+        pingMs = try c.decodeIfPresent(Int.self, forKey: .pingMs)
+        plot = try c.decodeIfPresent(String.self, forKey: .plot) ?? ""
+        cast = try c.decodeIfPresent(String.self, forKey: .cast) ?? ""
+        rating = try c.decodeIfPresent(String.self, forKey: .rating) ?? ""
+        year = try c.decodeIfPresent(String.self, forKey: .year) ?? ""
+        extraStreams = try c.decodeIfPresent([StreamServerOption].self, forKey: .extraStreams) ?? []
+        subtitles = try c.decodeIfPresent([SubtitleTrack].self, forKey: .subtitles) ?? []
+        episodes = try c.decodeIfPresent([SeriesEpisode].self, forKey: .episodes) ?? []
+        audioTrackNames = try c.decodeIfPresent([String].self, forKey: .audioTrackNames) ?? []
+        audioOnly = try c.decodeIfPresent(Bool.self, forKey: .audioOnly) ?? false
+    }
 }
 
 struct SubUser: Identifiable, Codable, Equatable {
@@ -397,8 +426,6 @@ class PanelStore: ObservableObject {
                           let metas = catJson["metas"] as? [[String: Any]] else { continue }
 
                     for meta in metas.prefix(maxItemsPerCatalog) {
-                        try? await Task.sleep(nanoseconds: 500_000_000)
-
                         guard let itemId = meta["id"] as? String else { continue }
                         var itemName = meta["name"] as? String ?? "بدون عنوان"
                         var poster = meta["poster"] as? String ?? ""
@@ -445,10 +472,10 @@ class PanelStore: ObservableObject {
                                let streams = sJson["streams"] as? [[String: Any]] {
 
                                 let validStreams = streams.filter {
-                                    ($0["infoHash"] == nil) && (($0["url"] as? String)?.hasPrefix("http") == true)
+                                    (($0["url"] as? String)?.hasPrefix("http") == true)
                                 }
 
-                                for (index, st) in validStreams.prefix(15).enumerated() {
+                                for (index, st) in validStreams.prefix(10).enumerated() {
                                     if let link = st["url"] as? String {
                                         let rawTitle = (st["title"] as? String) ?? (st["name"] as? String) ?? "سيرفر \(index + 1)"
                                         let cleanTitle = rawTitle.components(separatedBy: .newlines).first ?? "سيرفر \(index + 1)"
@@ -462,7 +489,7 @@ class PanelStore: ObservableObject {
                                let (subData, _) = try? await URLSession.shared.data(from: subURL),
                                let subJson = try? JSONSerialization.jsonObject(with: subData) as? [String: Any],
                                let subs = subJson["subtitles"] as? [[String: Any]] {
-                                for s in subs.prefix(6) {
+                                for s in subs {
                                     if let u = s["url"] as? String, let l = s["lang"] as? String {
                                         foundSubs.append(SubtitleTrack(lang: l == "ara" ? "العربية" : l, url: u))
                                     }
@@ -497,7 +524,6 @@ class PanelStore: ObservableObject {
                         } else if type == "series" && !rawVideos.isEmpty {
                             var fetchedEpisodes: [SeriesEpisode] = []
                             for vid in rawVideos.prefix(25) {
-                                try? await Task.sleep(nanoseconds: 350_000_000)
                                 guard let vidId = vid["id"] as? String else { continue }
                                 let seasonNum = vid["season"] as? Int ?? 1
                                 let epNum = vid["episode"] as? Int ?? 1
@@ -1432,6 +1458,8 @@ struct AddEditChannelSheet: View {
     @State private var newStreamName = ""
     @State private var newStreamURL = ""
     @State private var episodes: [SeriesEpisode] = []
+    @State private var audioTrackNames: [String] = Array(repeating: "", count: 8)
+    @State private var audioOnly = false
     @State private var previewItem: ChannelItem?
 
     var body: some View {
@@ -1533,6 +1561,18 @@ struct AddEditChannelSheet: View {
                     }
                 }
 
+                if type == .live {
+                    Section(header: Text("أسماء مسارات الصوت التي تحددها أنت")) {
+                        Text("اكتب أسماء المسارات كما تريد أن تظهر للمشاهد. الاختيار الفعلي يتم داخل مشغل كل مستخدم ولا يغيّر صوت بقية المشتركين.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        ForEach(0..<8, id: \\.self) { index in
+                            TextField("اسم مسار الصوت \(index + 1)", text: $audioTrackNames[index])
+                        }
+                        Toggle("تشغيل القناة بوضع الصوت فقط افتراضياً", isOn: $audioOnly)
+                    }
+                }
+
                 if type != .live {
                     Section(header: Text("5. تفاصيل القصة والممثلين")) {
                         TextField("الممثلين", text: $cast)
@@ -1577,7 +1617,9 @@ struct AddEditChannelSheet: View {
                                 plot: plot,
                                 cast: cast,
                                 extraStreams: extraStreams,
-                                episodes: episodes
+                                episodes: episodes,
+                                audioTrackNames: audioTrackNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+                                audioOnly: audioOnly
                             )
                         }) {
                             Label("تشغيل ومشاهدة البث الآن", systemImage: "play.rectangle.fill")
@@ -1604,6 +1646,8 @@ struct AddEditChannelSheet: View {
                             edited.cast = cast
                             edited.extraStreams = extraStreams
                             edited.episodes = episodes
+                            edited.audioTrackNames = audioTrackNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                            edited.audioOnly = audioOnly
                             store.updateChannel(edited)
                         } else {
                             store.addChannel(
@@ -1635,6 +1679,8 @@ struct AddEditChannelSheet: View {
                     cast = ch.cast
                     extraStreams = ch.extraStreams
                     episodes = ch.episodes
+                    audioTrackNames = Array(ch.audioTrackNames.prefix(8)) + Array(repeating: "", count: max(0, 8 - ch.audioTrackNames.count))
+                    audioOnly = ch.audioOnly
                 } else if !initialGroup.isEmpty {
                     group = initialGroup
                 }
