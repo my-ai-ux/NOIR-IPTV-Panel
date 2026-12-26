@@ -367,7 +367,9 @@ class PanelStore: ObservableObject {
         type: MediaType,
         plot: String = "",
         cast: String = "",
-        extraStreams: [StreamServerOption] = []
+        extraStreams: [StreamServerOption] = [],
+        audioTrackNames: [String] = [],
+        audioOnly: Bool = false
     ) {
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanURL.isEmpty else { return }
@@ -383,7 +385,9 @@ class PanelStore: ObservableObject {
             type: type,
             plot: plot,
             cast: cast,
-            extraStreams: extraStreams
+            extraStreams: extraStreams,
+            audioTrackNames: audioTrackNames,
+            audioOnly: audioOnly
         )
         channels.insert(item, at: 0)
         save()
@@ -1126,6 +1130,11 @@ struct ContentView: View {
                 .tabItem {
                     Label("سحب اشتراك وستريمو", systemImage: "sparkles.tv.fill")
                 }
+
+            AudioLibraryView()
+                .tabItem {
+                    Label("الصوتيات", systemImage: "waveform")
+                }
         }
         .accentColor(Color(red: 0.65, green: 0.35, blue: 0.98))
     }
@@ -1148,7 +1157,10 @@ struct ContentManagerView: View {
     }
 
     var groups: [String] {
-        ["الكل"] + store.allAvailableGroups
+        let scoped = selectedTypeFilter == "الكل"
+            ? store.channels.map { $0.group }
+            : store.channels.filter { $0.type.rawValue == selectedTypeFilter }.map { $0.group }
+        return ["الكل"] + Array(Set(scoped)).sorted()
     }
 
     var filteredChannels: [ChannelItem] {
@@ -1674,7 +1686,9 @@ struct AddEditChannelSheet: View {
                                 type: type,
                                 plot: plot,
                                 cast: cast,
-                                extraStreams: extraStreams
+                                extraStreams: extraStreams,
+                                audioTrackNames: audioTrackNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+                                audioOnly: audioOnly
                             )
                         }
                         dismiss()
@@ -1851,7 +1865,7 @@ struct ToolsView: View {
     @ObservedObject var store: PanelStore
     @State private var importMode = 0
     @State private var stremioManifest = ""
-    @State private var stremioLimit = 15
+    @State private var stremioLimit = 10
     @State private var xtreamHost = ""
     @State private var xtreamUser = ""
     @State private var xtreamPass = ""
@@ -1875,9 +1889,9 @@ struct ToolsView: View {
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
 
-                        Stepper("عدد العناصر لكل قسم: \(stremioLimit)", value: $stremioLimit, in: 5...50, step: 5)
+                        Stepper("عدد العناصر لكل قسم: \(stremioLimit)", value: $stremioLimit, in: 1...50, step: 1)
 
-                        Text("يجلب الأفلام والمسلسلات مع البوستر، الوصف، الحلقات، الترجمات، وحتى 15 سيرفر لكل عمل.")
+                        Text("يجلب الأفلام والمسلسلات مع البوستر والوصف والحلقات والترجمات، وحتى 10 سيرفرات لكل عمل.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
 
@@ -2094,6 +2108,79 @@ struct PanelManagerSheet: View {
                 Text(message)
             }
         }
+    }
+}
+
+
+struct AudioLibraryView: View {
+    @State private var urlText = ""
+    @State private var title = ""
+    @State private var player: AVPlayer?
+    @State private var currentURL = ""
+    @State private var errorText = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("تشغيل رابط صوتي")) {
+                    TextField("اسم المقطع (اختياري)", text: $title)
+                    TextField("رابط MP3 / M4A / AAC / WAV / FLAC / OGG أو بث صوتي", text: $urlText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    Button {
+                        playAudio()
+                    } label: {
+                        Label("تشغيل الصوت فقط", systemImage: "play.fill")
+                    }
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if !errorText.isEmpty {
+                        Text(errorText).font(.caption).foregroundColor(.red)
+                    }
+                }
+                if !currentURL.isEmpty {
+                    Section(header: Text("المشغل")) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "waveform")
+                                .font(.largeTitle)
+                                .foregroundColor(.purple)
+                            VStack(alignment: .leading) {
+                                Text(title.isEmpty ? "مقطع صوتي" : title).font(.headline)
+                                Text("وضع صوت فقط — لا يتم عرض الفيديو")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        HStack {
+                            Button { player?.play() } label: { Label("تشغيل", systemImage: "play.fill") }
+                            Button { player?.pause() } label: { Label("إيقاف مؤقت", systemImage: "pause.fill") }
+                            Button {
+                                player?.pause()
+                                player = nil
+                                currentURL = ""
+                            } label: { Label("إيقاف", systemImage: "stop.fill") }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("الصوتيات")
+            .onDisappear { player?.pause() }
+        }
+    }
+
+    private func playAudio() {
+        let clean = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: clean), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            errorText = "أدخل رابط HTTP أو HTTPS صالحاً."
+            return
+        }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player?.pause()
+        player = AVPlayer(url: url)
+        currentURL = clean
+        errorText = ""
+        player?.play()
     }
 }
 
