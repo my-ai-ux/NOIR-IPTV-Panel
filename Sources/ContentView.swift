@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import UIKit
+import Security
 
 @main
 struct NOIRPanelApp: App {
@@ -18,6 +19,7 @@ struct NOIRPanelApp: App {
             }
         }
     }
+
 }
 
 // MARK: - Models
@@ -55,6 +57,7 @@ struct StreamServerOption: Codable, Equatable, Identifiable {
     var name: String      // اسم السيرفر أو المعلق (مثلاً: 4K TorBox أو فهد العتيبي)
     var url: String
     var quality: String = ""
+    var language: String = ""
 }
 
 struct SubtitleTrack: Codable, Equatable, Identifiable {
@@ -92,6 +95,49 @@ struct ChannelItem: Identifiable, Codable, Equatable {
     var extraStreams: [StreamServerOption] = [] // للمعلقين الإضافيين في البث أو السيرفرات الإضافية للأفلام
     var subtitles: [SubtitleTrack] = []
     var episodes: [SeriesEpisode] = []
+    var audioTrackNames: [String] = []
+    var audioOnly: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, group, logo, backdrop, url, type, health, pingMs, plot, cast, rating, year
+        case extraStreams, subtitles, episodes, audioTrackNames, audioOnly
+    }
+
+    init(
+        id: UUID = UUID(), name: String, group: String, logo: String, backdrop: String = "",
+        url: String, type: MediaType = .live, health: StreamHealth = .unknown, pingMs: Int? = nil,
+        plot: String = "", cast: String = "", rating: String = "", year: String = "",
+        extraStreams: [StreamServerOption] = [], subtitles: [SubtitleTrack] = [],
+        episodes: [SeriesEpisode] = [], audioTrackNames: [String] = [], audioOnly: Bool = false
+    ) {
+        self.id = id; self.name = name; self.group = group; self.logo = logo; self.backdrop = backdrop
+        self.url = url; self.type = type; self.health = health; self.pingMs = pingMs
+        self.plot = plot; self.cast = cast; self.rating = rating; self.year = year
+        self.extraStreams = extraStreams; self.subtitles = subtitles; self.episodes = episodes
+        self.audioTrackNames = audioTrackNames; self.audioOnly = audioOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        group = try c.decodeIfPresent(String.self, forKey: .group) ?? "عام"
+        logo = try c.decodeIfPresent(String.self, forKey: .logo) ?? ""
+        backdrop = try c.decodeIfPresent(String.self, forKey: .backdrop) ?? ""
+        url = try c.decode(String.self, forKey: .url)
+        type = try c.decodeIfPresent(MediaType.self, forKey: .type) ?? .live
+        health = try c.decodeIfPresent(StreamHealth.self, forKey: .health) ?? .unknown
+        pingMs = try c.decodeIfPresent(Int.self, forKey: .pingMs)
+        plot = try c.decodeIfPresent(String.self, forKey: .plot) ?? ""
+        cast = try c.decodeIfPresent(String.self, forKey: .cast) ?? ""
+        rating = try c.decodeIfPresent(String.self, forKey: .rating) ?? ""
+        year = try c.decodeIfPresent(String.self, forKey: .year) ?? ""
+        extraStreams = try c.decodeIfPresent([StreamServerOption].self, forKey: .extraStreams) ?? []
+        subtitles = try c.decodeIfPresent([SubtitleTrack].self, forKey: .subtitles) ?? []
+        episodes = try c.decodeIfPresent([SeriesEpisode].self, forKey: .episodes) ?? []
+        audioTrackNames = try c.decodeIfPresent([String].self, forKey: .audioTrackNames) ?? []
+        audioOnly = try c.decodeIfPresent(Bool.self, forKey: .audioOnly) ?? false
+    }
 }
 
 struct SubUser: Identifiable, Codable, Equatable {
@@ -134,10 +180,15 @@ class PanelStore: ObservableObject {
     @Published var isSyncing = false
     @Published var syncStatus = "جاهز للمزامنة"
     @Published var panelStatus = ""
+    @Published var cloudStatsSummary = ""
 
     private var isLoadingLocal = false
     let serverURL = "https://noir-server.mkdos101.workers.dev"
-    let adminKey = "NoirServer_2026_Key"
+    @Published var adminKey: String = KeychainStore.load(service: "com.noir.iptvpanel", account: "cloud-admin-key") ?? "" {
+        didSet {
+            KeychainStore.save(adminKey, service: "com.noir.iptvpanel", account: "cloud-admin-key")
+        }
+    }
 
     init() {
         loadPanelsList()
@@ -165,6 +216,33 @@ class PanelStore: ObservableObject {
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
         return request
+    }
+
+    // MARK: - إحصائيات اللوحة من السيرفر
+    func fetchCloudStats() {
+        guard let encodedID = currentPanelID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let request = authorizedRequest(path: "/api/stats?panelId=\(encodedID)") else {
+            cloudStatsSummary = "الإحصائيات السحابية غير مهيأة"
+            return
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            Task { @MainActor in
+                guard let data,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200,
+                      error == nil,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let content = json["content"] as? [String: Any],
+                      let subscribers = json["subscribers"] as? [String: Any] else {
+                    self.cloudStatsSummary = "تعذر تحديث إحصائيات السيرفر"
+                    return
+                }
+                let episodes = content["episodes"] as? Int ?? 0
+                let activeUsers = subscribers["active"] as? Int ?? 0
+                let totalUsers = subscribers["total"] as? Int ?? 0
+                self.cloudStatsSummary = "السيرفر: \(episodes) حلقة · \(activeUsers)/\(totalUsers) مشترك نشط"
+            }
+        }.resume()
     }
 
     // MARK: - إدارة اللوحات المستقلة (محلي + سحابي)
@@ -263,50 +341,72 @@ class PanelStore: ObservableObject {
         if pull { pullFromCloud() }
     }
 
-    // MARK: - إدارة الأقسام (بدون إعادة إنشاء للأقسام المحذوفة)
-    var allAvailableGroups: [String] {
-        let fromChannels = channels.map { $0.group }
-        return Array(Set(savedCategories + fromChannels)).filter { !$0.isEmpty }.sorted()
+    // MARK: - أقسام مستقلة لكل نوع محتوى
+    private func typedCategoryKey(_ name: String, type: MediaType) -> String {
+        "\(type.rawValue)::\(name)"
     }
 
-    func registerCategory(_ name: String) {
+    private func decodedCategory(_ stored: String) -> (type: MediaType?, name: String) {
+        guard let separator = stored.range(of: "::"),
+              let type = MediaType.allCases.first(where: { $0.rawValue == String(stored[..<separator.lowerBound]) }) else {
+            return (nil, stored)
+        }
+        return (type, String(stored[separator.upperBound...]))
+    }
+
+    var allAvailableGroups: [String] {
+        let stored = savedCategories.map { decodedCategory($0).name }
+        return Array(Set(stored + channels.map { $0.group })).filter { !$0.isEmpty }.sorted()
+    }
+
+    func groups(for type: MediaType) -> [String] {
+        let stored = savedCategories.compactMap { value -> String? in
+            let decoded = decodedCategory(value)
+            return decoded.type == nil || decoded.type == type ? decoded.name : nil
+        }
+        let used = channels.filter { $0.type == type }.map { $0.group }
+        return Array(Set(stored + used)).filter { !$0.isEmpty }.sorted()
+    }
+
+    func registerCategory(_ name: String, for type: MediaType? = nil) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty && !savedCategories.contains(clean) {
-            savedCategories.append(clean)
+        guard !clean.isEmpty else { return }
+        let stored = type.map { typedCategoryKey(clean, type: $0) } ?? clean
+        if !savedCategories.contains(stored) {
+            savedCategories.append(stored)
         }
     }
 
-    func renameCategory(oldName: String, newName: String) {
+    func renameCategory(oldName: String, newName: String, for type: MediaType? = nil) {
         let cleanNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanNew.isEmpty, cleanNew != oldName else { return }
+        let oldKey = type.map { typedCategoryKey(oldName, type: $0) } ?? oldName
+        let newKey = type.map { typedCategoryKey(cleanNew, type: $0) } ?? cleanNew
 
-        if let idx = savedCategories.firstIndex(of: oldName) {
-            savedCategories[idx] = cleanNew
-        } else if !savedCategories.contains(cleanNew) {
-            savedCategories.append(cleanNew)
+        if let index = savedCategories.firstIndex(of: oldKey) {
+            savedCategories[index] = newKey
+        } else if !savedCategories.contains(newKey) {
+            savedCategories.append(newKey)
         }
 
-        for i in channels.indices {
-            if channels[i].group == oldName {
-                channels[i].group = cleanNew
-            }
+        for index in channels.indices where channels[index].group == oldName && (type == nil || channels[index].type == type) {
+            channels[index].group = cleanNew
         }
         save()
         syncToCloud()
     }
 
-    func deleteCategory(_ categoryName: String, deleteChannelsInside: Bool) {
-        savedCategories.removeAll { $0 == categoryName }
+    func deleteCategory(_ categoryName: String, deleteChannelsInside: Bool, for type: MediaType? = nil) {
+        let key = type.map { typedCategoryKey(categoryName, type: $0) } ?? categoryName
+        savedCategories.removeAll { $0 == key }
         if deleteChannelsInside {
-            channels.removeAll { $0.group == categoryName }
+            channels.removeAll { $0.group == categoryName && (type == nil || $0.type == type) }
         } else {
-            for i in channels.indices {
-                if channels[i].group == categoryName {
-                    channels[i].group = "عام"
-                }
+            for index in channels.indices where channels[index].group == categoryName && (type == nil || channels[index].type == type) {
+                channels[index].group = "عام"
             }
-            if !channels.filter({ $0.group == "عام" }).isEmpty {
-                registerCategory("عام")
+            if channels.contains(where: { $0.group == "عام" && (type == nil || $0.type == type) }) {
+                registerCategory("عام", for: type)
             }
         }
         save()
@@ -323,12 +423,14 @@ class PanelStore: ObservableObject {
         type: MediaType,
         plot: String = "",
         cast: String = "",
-        extraStreams: [StreamServerOption] = []
+        extraStreams: [StreamServerOption] = [],
+        audioTrackNames: [String] = [],
+        audioOnly: Bool = false
     ) {
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanURL.isEmpty else { return }
         let finalGroup = group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "عام" : group.trimmingCharacters(in: .whitespacesAndNewlines)
-        registerCategory(finalGroup)
+        registerCategory(finalGroup, for: type)
 
         let item = ChannelItem(
             name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "عنصر جديد" : name,
@@ -339,7 +441,9 @@ class PanelStore: ObservableObject {
             type: type,
             plot: plot,
             cast: cast,
-            extraStreams: extraStreams
+            extraStreams: extraStreams,
+            audioTrackNames: audioTrackNames,
+            audioOnly: audioOnly
         )
         channels.insert(item, at: 0)
         save()
@@ -349,7 +453,7 @@ class PanelStore: ObservableObject {
 
     func updateChannel(_ updated: ChannelItem) {
         if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
-            registerCategory(updated.group)
+            registerCategory(updated.group, for: updated.type)
             channels[idx] = updated
             save()
             checkStreamHealth(id: updated.id)
@@ -357,7 +461,7 @@ class PanelStore: ObservableObject {
         }
     }
 
-    // MARK: - سحب ستريمو المطور (عربي + حلقات بصورها ووصفها + 15 سيرفر + ترجمة)
+    // MARK: - سحب Stremio للأفلام والمسلسلات (حتى 10 روابط لكل عمل)
     func importFromStremioAddon(manifestURL: String, maxItemsPerCatalog: Int = 20, completion: @escaping (String) -> Void) {
         var clean = manifestURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("stremio://") {
@@ -397,8 +501,6 @@ class PanelStore: ObservableObject {
                           let metas = catJson["metas"] as? [[String: Any]] else { continue }
 
                     for meta in metas.prefix(maxItemsPerCatalog) {
-                        try? await Task.sleep(nanoseconds: 500_000_000)
-
                         guard let itemId = meta["id"] as? String else { continue }
                         var itemName = meta["name"] as? String ?? "بدون عنوان"
                         var poster = meta["poster"] as? String ?? ""
@@ -415,29 +517,48 @@ class PanelStore: ObservableObject {
                             "https://v3-cinemeta.strem.io/meta/\(type)/\(itemId).json"
                         ]
 
-                        for mSrc in metaSources {
-                            if let metaURL = URL(string: mSrc),
-                               let (metaData, _) = try? await URLSession.shared.data(from: metaURL),
-                               let metaWrapper = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
-                               let fullMeta = metaWrapper["meta"] as? [String: Any] {
+                        let needsMetadataFallback = poster.isEmpty || plot.isEmpty || (type == "series" && rawVideos.isEmpty)
+                        if needsMetadataFallback {
+                            for mSrc in metaSources {
+                                if let metaURL = URL(string: mSrc),
+                                   let (metaData, _) = try? await URLSession.shared.data(from: metaURL),
+                                   let metaWrapper = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
+                                   let fullMeta = metaWrapper["meta"] as? [String: Any] {
 
-                                if let n = fullMeta["name"] as? String, !n.isEmpty { itemName = n }
-                                if let p = fullMeta["poster"] as? String, !p.isEmpty { poster = p }
-                                if let bg = fullMeta["background"] as? String, !bg.isEmpty { backdrop = bg }
-                                if let d = fullMeta["description"] as? String, !d.isEmpty { plot = d }
-                                if let c = fullMeta["cast"] as? [String], !c.isEmpty { castList = c.joined(separator: "، ") }
-                                if let r = fullMeta["imdbRating"] as? String, !r.isEmpty { rating = r }
-                                if let y = fullMeta["releaseInfo"] as? String, !y.isEmpty { year = y }
-                                if rawVideos.isEmpty, let vids = fullMeta["videos"] as? [[String: Any]] {
-                                    rawVideos = vids
+                                    if let n = fullMeta["name"] as? String, !n.isEmpty { itemName = n }
+                                    if let p = fullMeta["poster"] as? String, !p.isEmpty { poster = p }
+                                    if let bg = fullMeta["background"] as? String, !bg.isEmpty { backdrop = bg }
+                                    if let d = fullMeta["description"] as? String, !d.isEmpty { plot = d }
+                                    if let c = fullMeta["cast"] as? [String], !c.isEmpty { castList = c.joined(separator: "، ") }
+                                    if let r = fullMeta["imdbRating"] as? String, !r.isEmpty { rating = r }
+                                    if let y = fullMeta["releaseInfo"] as? String, !y.isEmpty { year = y }
+                                    if rawVideos.isEmpty, let vids = fullMeta["videos"] as? [[String: Any]] {
+                                        rawVideos = vids
+                                    }
+                                    if !rawVideos.isEmpty { break }
                                 }
                             }
                         }
 
-                        // دالة مساعدة لسحب أكثر من 10 سيرفرات + الترجمات
+                        // جلب حتى 10 روابط مباشرة والترجمات التي ترجعها الإضافة
                         func fetchServersAndSubs(streamPath: String) async -> ([StreamServerOption], [SubtitleTrack]) {
                             var foundServers: [StreamServerOption] = []
                             var foundSubs: [SubtitleTrack] = []
+
+                            func appendSubtitles(_ rows: [[String: Any]]) {
+                                for row in rows {
+                                    guard let subtitleURL = row["url"] as? String,
+                                          subtitleURL.hasPrefix("http") else { continue }
+                                    let rawLanguage = (row["lang"] as? String) ?? (row["language"] as? String) ?? "غير محدد"
+                                    let language: String
+                                    switch rawLanguage.lowercased() {
+                                    case "ara", "ar": language = "العربية"
+                                    case "eng", "en": language = "الإنجليزية"
+                                    default: language = rawLanguage
+                                    }
+                                    foundSubs.append(SubtitleTrack(lang: language, url: subtitleURL))
+                                }
+                            }
 
                             if let sURL = URL(string: "\(baseURL)/stream/\(streamPath).json"),
                                let (sData, _) = try? await URLSession.shared.data(from: sURL),
@@ -445,16 +566,26 @@ class PanelStore: ObservableObject {
                                let streams = sJson["streams"] as? [[String: Any]] {
 
                                 let validStreams = streams.filter {
-                                    ($0["infoHash"] == nil) && (($0["url"] as? String)?.hasPrefix("http") == true)
+                                    (($0["url"] as? String)?.hasPrefix("http") == true)
                                 }
 
-                                for (index, st) in validStreams.prefix(15).enumerated() {
+                                for (index, st) in validStreams.prefix(10).enumerated() {
                                     if let link = st["url"] as? String {
                                         let rawTitle = (st["title"] as? String) ?? (st["name"] as? String) ?? "سيرفر \(index + 1)"
                                         let cleanTitle = rawTitle.components(separatedBy: .newlines).first ?? "سيرفر \(index + 1)"
-                                        foundServers.append(StreamServerOption(name: "سيرفر \(index + 1) · \(cleanTitle)", url: link))
+                                        let hints = st["behaviorHints"] as? [String: Any] ?? [:]
+                                        let quality = (st["quality"] as? String) ?? (hints["filename"] as? String) ?? ""
+                                        let language = (st["language"] as? String) ?? (st["lang"] as? String) ?? ""
+                                        foundServers.append(StreamServerOption(
+                                            name: "سيرفر \(index + 1) · \(cleanTitle)",
+                                            url: link,
+                                            quality: quality,
+                                            language: language
+                                        ))
                                     }
+                                    appendSubtitles(st["subtitles"] as? [[String: Any]] ?? [])
                                 }
+                                appendSubtitles(sJson["subtitles"] as? [[String: Any]] ?? [])
                             }
 
                             // جلب الترجمات من OpenSubtitles Stremio Addon
@@ -462,13 +593,11 @@ class PanelStore: ObservableObject {
                                let (subData, _) = try? await URLSession.shared.data(from: subURL),
                                let subJson = try? JSONSerialization.jsonObject(with: subData) as? [String: Any],
                                let subs = subJson["subtitles"] as? [[String: Any]] {
-                                for s in subs.prefix(6) {
-                                    if let u = s["url"] as? String, let l = s["lang"] as? String {
-                                        foundSubs.append(SubtitleTrack(lang: l == "ara" ? "العربية" : l, url: u))
-                                    }
-                                }
+                                appendSubtitles(subs)
                             }
 
+                            var seenSubtitleURLs = Set<String>()
+                            foundSubs = foundSubs.filter { seenSubtitleURLs.insert($0.url).inserted }
                             return (foundServers, foundSubs)
                         }
 
@@ -476,7 +605,7 @@ class PanelStore: ObservableObject {
                             let (servers, subs) = await fetchServersAndSubs(streamPath: "movie/\(itemId)")
                             if let firstServer = servers.first {
                                 let groupTitle = "\(addonName) - \(catName)"
-                                self.registerCategory(groupTitle)
+                                self.registerCategory(groupTitle, for: type == "movie" ? .vod : .series)
                                 let newMovie = ChannelItem(
                                     name: itemName,
                                     group: groupTitle,
@@ -488,7 +617,7 @@ class PanelStore: ObservableObject {
                                     cast: castList,
                                     rating: rating,
                                     year: year,
-                                    extraStreams: servers,
+                                    extraStreams: Array(servers.dropFirst()),
                                     subtitles: subs
                                 )
                                 self.channels.insert(newMovie, at: 0)
@@ -497,7 +626,6 @@ class PanelStore: ObservableObject {
                         } else if type == "series" && !rawVideos.isEmpty {
                             var fetchedEpisodes: [SeriesEpisode] = []
                             for vid in rawVideos.prefix(25) {
-                                try? await Task.sleep(nanoseconds: 350_000_000)
                                 guard let vidId = vid["id"] as? String else { continue }
                                 let seasonNum = vid["season"] as? Int ?? 1
                                 let epNum = vid["episode"] as? Int ?? 1
@@ -522,7 +650,7 @@ class PanelStore: ObservableObject {
 
                             if !fetchedEpisodes.isEmpty {
                                 let groupTitle = "\(addonName) - \(catName)"
-                                self.registerCategory(groupTitle)
+                                self.registerCategory(groupTitle, for: .series)
                                 let newSeries = ChannelItem(
                                     name: itemName,
                                     group: groupTitle,
@@ -580,27 +708,87 @@ class PanelStore: ObservableObject {
                     currentLogo = lg
                 }
             } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-                registerCategory(currentGroup)
+                let parsedURL = URLComponents(string: trimmed)
+                let urlPath = (parsedURL?.path ?? trimmed).lowercased()
+                var cleanGroup = currentGroup.trimmingCharacters(in: .whitespacesAndNewlines)
                 let detectedType: MediaType
-                if trimmed.contains("/movie/") || trimmed.hasSuffix(".mp4") || trimmed.hasSuffix(".mkv") {
+
+                if cleanGroup.hasPrefix("[مباشر] ") {
+                    detectedType = .live
+                    cleanGroup = String(cleanGroup.dropFirst("[مباشر] ".count))
+                } else if cleanGroup.hasPrefix("[أفلام] ") {
                     detectedType = .vod
-                } else if trimmed.contains("/series/") {
+                    cleanGroup = String(cleanGroup.dropFirst("[أفلام] ".count))
+                } else if cleanGroup.hasPrefix("[مسلسلات] ") {
+                    detectedType = .series
+                    cleanGroup = String(cleanGroup.dropFirst("[مسلسلات] ".count))
+                } else if urlPath.contains("/movie/") || [".mp4", ".mkv", ".avi", ".mov"].contains(where: { urlPath.hasSuffix($0) }) {
+                    detectedType = .vod
+                } else if urlPath.contains("/series/") {
                     detectedType = .series
                 } else {
                     detectedType = defaultType
                 }
 
-                let item = ChannelItem(
-                    name: currentName.isEmpty ? "قناة \(importedCount + 1)" : currentName,
-                    group: currentGroup,
-                    logo: currentLogo,
-                    url: trimmed,
-                    type: detectedType
-                )
-                channels.append(item)
+                let finalGroup = cleanGroup.isEmpty ? "مستورد" : cleanGroup
+                registerCategory(finalGroup, for: detectedType)
+                let displayName = currentName.isEmpty ? "عنصر \(importedCount + 1)" : currentName
+                let episodePattern = #"^(.*?)\s+-\s+S(\d+)E(\d+)(?:\s*\((.*)\))?$"#
+                let episodeRegex = try? NSRegularExpression(pattern: episodePattern, options: [.caseInsensitive])
+                let episodeRange = NSRange(displayName.startIndex..., in: displayName)
+
+                if detectedType == .series,
+                   let match = episodeRegex?.firstMatch(in: displayName, range: episodeRange),
+                   let seriesNameRange = Range(match.range(at: 1), in: displayName),
+                   let seasonRange = Range(match.range(at: 2), in: displayName),
+                   let episodeNumberRange = Range(match.range(at: 3), in: displayName),
+                   let seasonNumber = Int(displayName[seasonRange]),
+                   let episodeNumber = Int(displayName[episodeNumberRange]) {
+                    let episodeTitle: String
+                    if match.range(at: 4).location != NSNotFound,
+                       let titleRange = Range(match.range(at: 4), in: displayName) {
+                        episodeTitle = String(displayName[titleRange])
+                    } else {
+                        episodeTitle = "الحلقة \(episodeNumber)"
+                    }
+                    let seriesName = String(displayName[seriesNameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let episode = SeriesEpisode(
+                        season: seasonNumber,
+                        episode: episodeNumber,
+                        title: episodeTitle,
+                        thumbnail: currentLogo,
+                        url: trimmed
+                    )
+                    if let existingIndex = channels.firstIndex(where: {
+                        $0.type == .series && $0.group == finalGroup && $0.name == seriesName
+                    }) {
+                        channels[existingIndex].episodes.append(episode)
+                        channels[existingIndex].episodes.sort {
+                            $0.season == $1.season ? $0.episode < $1.episode : $0.season < $1.season
+                        }
+                    } else {
+                        channels.append(ChannelItem(
+                            name: seriesName.isEmpty ? displayName : seriesName,
+                            group: finalGroup,
+                            logo: currentLogo,
+                            url: trimmed,
+                            type: .series,
+                            episodes: [episode]
+                        ))
+                    }
+                } else {
+                    channels.append(ChannelItem(
+                        name: displayName,
+                        group: finalGroup,
+                        logo: currentLogo,
+                        url: trimmed,
+                        type: detectedType
+                    ))
+                }
                 importedCount += 1
                 currentName = ""
                 currentLogo = ""
+                currentGroup = "مستورد"
             }
         }
         if importedCount > 0 {
@@ -659,7 +847,17 @@ class PanelStore: ObservableObject {
         let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let m3uLink = "\(cleanHost)/get.php?username=\(u)&password=\(p)&type=m3u_plus&output=ts"
+        var components = URLComponents(string: "\(cleanHost)/get.php")
+        components?.queryItems = [
+            URLQueryItem(name: "username", value: u),
+            URLQueryItem(name: "password", value: p),
+            URLQueryItem(name: "type", value: "m3u_plus"),
+            URLQueryItem(name: "output", value: "ts")
+        ]
+        guard let m3uLink = components?.url?.absoluteString else {
+            completion("تعذر تكوين رابط Xtream")
+            return
+        }
         importFromM3UURL(
             m3uLink,
             sourceType: "Xtream",
@@ -793,13 +991,15 @@ class PanelStore: ObservableObject {
                     "url": ch.url, "type": ch.type.serverCode,
                     "plot": ch.plot, "cast": ch.cast, "rating": ch.rating,
                     "year": ch.year,
-                    "extraStreams": ch.extraStreams.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
+                    "audioTrackNames": ch.audioTrackNames,
+                    "audioOnly": ch.audioOnly,
+                    "extraStreams": ch.extraStreams.map { ["name": $0.name, "url": $0.url, "quality": $0.quality, "language": $0.language] },
                     "subtitles": ch.subtitles.map { ["lang": $0.lang, "url": $0.url] },
                     "episodes": ch.episodes.map { [
                         "season": $0.season, "episode": $0.episode,
                         "title": $0.title, "overview": $0.overview,
                         "thumbnail": $0.thumbnail, "url": $0.url,
-                        "servers": $0.servers.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
+                        "servers": $0.servers.map { ["name": $0.name, "url": $0.url, "quality": $0.quality, "language": $0.language] },
                         "subtitles": $0.subtitles.map { ["lang": $0.lang, "url": $0.url] }
                     ] }
                 ] as [String: Any]
@@ -838,6 +1038,7 @@ class PanelStore: ObservableObject {
                 self.isSyncing = false
                 if let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil {
                     self.syncStatus = "تم تحديث \(self.currentPanel.name) ✓"
+                    self.fetchCloudStats()
                 } else {
                     let serverMessage = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     self.syncStatus = serverMessage.isEmpty ? "فشل رفع اللوحة" : "فشل الرفع: \(serverMessage)"
@@ -879,10 +1080,12 @@ class PanelStore: ObservableObject {
                         let cast = dict["cast"] as? String ?? ""
                         let rating = dict["rating"] as? String ?? ""
                         let year = dict["year"] as? String ?? ""
+                        let audioTrackNames = dict["audioTrackNames"] as? [String] ?? []
+                        let audioOnly = dict["audioOnly"] as? Bool ?? false
 
                         let extras = (dict["extraStreams"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
                             guard let u = s["url"] as? String else { return nil }
-                            return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "")
+                            return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "", language: s["language"] as? String ?? "")
                         }
 
                         let subs = (dict["subtitles"] as? [[String: Any]] ?? []).compactMap { s -> SubtitleTrack? in
@@ -894,7 +1097,7 @@ class PanelStore: ObservableObject {
                             guard let episodeURL = item["url"] as? String else { return nil }
                             let epServers = (item["servers"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
                                 guard let u = s["url"] as? String else { return nil }
-                                return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "")
+                                return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "", language: s["language"] as? String ?? "")
                             }
                             return SeriesEpisode(
                                 season: item["season"] as? Int ?? 1,
@@ -910,7 +1113,8 @@ class PanelStore: ObservableObject {
                             name: name, group: group, logo: logo, backdrop: backdrop, url: streamUrl,
                             type: MediaType.fromServer(typeStr), plot: plot,
                             cast: cast, rating: rating, year: year,
-                            extraStreams: extras, subtitles: subs, episodes: episodes
+                            extraStreams: extras, subtitles: subs, episodes: episodes,
+                            audioTrackNames: audioTrackNames, audioOnly: audioOnly
                         )
                     }
                 }
@@ -1065,6 +1269,37 @@ class PanelStore: ObservableObject {
     }
 }
 
+// MARK: - Secure Keychain Storage
+enum KeychainStore {
+    static func load(service: String, account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ value: String, service: String, account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(base as CFDictionary)
+        guard !value.isEmpty else { return }
+        var item = base
+        item[kSecValueData as String] = Data(value.utf8)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(item as CFDictionary, nil)
+    }
+}
+
 // MARK: - Main Tab View
 struct ContentView: View {
     @ObservedObject var store: PanelStore
@@ -1085,8 +1320,59 @@ struct ContentView: View {
                 .tabItem {
                     Label("سحب اشتراك وستريمو", systemImage: "sparkles.tv.fill")
                 }
+
+            AudioLibraryView()
+                .tabItem {
+                    Label("الصوتيات", systemImage: "waveform")
+                }
+
+            AdminConnectionSettingsView(store: store)
+                .tabItem {
+                    Label("الإعدادات", systemImage: "gearshape.fill")
+                }
         }
         .accentColor(Color(red: 0.65, green: 0.35, blue: 0.98))
+    }
+}
+
+// MARK: - Cloud Admin Connection Settings
+struct AdminConnectionSettingsView: View {
+    @ObservedObject var store: PanelStore
+    @State private var draftKey = ""
+    @State private var savedMessage = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("اتصال سيرفر NOIR") {
+                    Text("أدخل مفتاح الإدارة الذي ضبطته في Cloudflare Worker. يُحفظ على الجهاز داخل Keychain ولا يُضمّن في ملفات التطبيق.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    SecureField("مفتاح الإدارة", text: $draftKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("حفظ المفتاح") {
+                        store.adminKey = draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                        store.fetchPanels()
+                        savedMessage = store.adminKey.isEmpty ? "تم مسح المفتاح؛ المزامنة السحابية متوقفة." : "تم حفظ المفتاح على هذا الجهاز."
+                    }
+                    .disabled(draftKey == store.adminKey)
+                    if !savedMessage.isEmpty {
+                        Text(savedMessage).font(.caption).foregroundColor(.secondary)
+                    }
+                    Text(store.adminKey.isEmpty ? "غير متصل — الحفظ محلي فقط" : "تم إعداد مفتاح الاتصال")
+                        .font(.caption)
+                        .foregroundColor(store.adminKey.isEmpty ? .orange : .green)
+                }
+                Section("معلومات الأمان") {
+                    Text("إذا كان مفتاح سابق قد نُشر داخل مستودع عام، غيّره في إعدادات Cloudflare Worker قبل استخدام المفتاح الجديد هنا.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("الإعدادات")
+            .onAppear { draftKey = store.adminKey }
+        }
     }
 }
 
@@ -1107,7 +1393,10 @@ struct ContentManagerView: View {
     }
 
     var groups: [String] {
-        ["الكل"] + store.allAvailableGroups
+        let scoped = selectedTypeFilter == "الكل"
+            ? store.channels.map { $0.group }
+            : store.channels.filter { $0.type.rawValue == selectedTypeFilter }.map { $0.group }
+        return ["الكل"] + Array(Set(scoped)).sorted()
     }
 
     var filteredChannels: [ChannelItem] {
@@ -1129,6 +1418,14 @@ struct ContentManagerView: View {
                     StatBox(title: "شغال", value: "\(store.channels.filter { $0.health == .online }.count)", color: .green)
                 }
                 .padding(.horizontal)
+
+                if !store.cloudStatsSummary.isEmpty {
+                    Text(store.cloudStatsSummary)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                }
 
                 Picker("النوع", selection: $selectedTypeFilter) {
                     ForEach(typeFilters, id: \.self) { t in
@@ -1321,6 +1618,7 @@ struct ManageCategoriesSheet: View {
     @ObservedObject var store: PanelStore
     @Binding var selectedGroup: String
     @State private var newCatName = ""
+    @State private var selectedType: MediaType = .live
     @State private var categoryToRename: String?
     @State private var renameText = ""
     @State private var categoryToDelete: String?
@@ -1328,11 +1626,20 @@ struct ManageCategoriesSheet: View {
     var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("نوع المحتوى")) {
+                    Picker("الأقسام تخص", selection: $selectedType) {
+                        ForEach(MediaType.allCases, id: \.self) { type in
+                            Text(type.rawValue).tag(type)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Section(header: Text("إنشاء قسم جديد")) {
                     HStack {
                         TextField("اسم القسم (مثال: الرياضية، وثائقي)", text: $newCatName)
                         Button("إضافة") {
-                            store.registerCategory(newCatName)
+                            store.registerCategory(newCatName, for: selectedType)
                             store.forceSaveNow()
                             newCatName = ""
                         }
@@ -1341,11 +1648,11 @@ struct ManageCategoriesSheet: View {
                 }
 
                 Section(header: Text("الأقسام الحالية (اضغط لتغيير الاسم أو اسحب للحذف)")) {
-                    ForEach(store.allAvailableGroups, id: \.self) { cat in
+                    ForEach(store.groups(for: selectedType), id: \.self) { cat in
                         HStack {
                             Text(cat)
                             Spacer()
-                            Text("\(store.channels.filter { $0.group == cat }.count) عنصر")
+                            Text("\(store.channels.filter { $0.group == cat && $0.type == selectedType }.count) عنصر")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Image(systemName: "pencil")
@@ -1359,7 +1666,7 @@ struct ManageCategoriesSheet: View {
                         }
                     }
                     .onDelete { idx in
-                        let items = store.allAvailableGroups
+                        let items = store.groups(for: selectedType)
                         if let first = idx.first {
                             categoryToDelete = items[first]
                         }
@@ -1378,7 +1685,7 @@ struct ManageCategoriesSheet: View {
                 Button("حفظ التعديل") {
                     if let old = categoryToRename {
                         let cleanNew = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        store.renameCategory(oldName: old, newName: cleanNew)
+                        store.renameCategory(oldName: old, newName: cleanNew, for: selectedType)
                         if selectedGroup == old && !cleanNew.isEmpty {
                             selectedGroup = cleanNew
                         }
@@ -1393,14 +1700,14 @@ struct ManageCategoriesSheet: View {
             ), titleVisibility: .visible) {
                 Button("حذف القسم مع جميع المحتوى بداخله", role: .destructive) {
                     if let target = categoryToDelete {
-                        store.deleteCategory(target, deleteChannelsInside: true)
+                        store.deleteCategory(target, deleteChannelsInside: true, for: selectedType)
                         if selectedGroup == target { selectedGroup = "الكل" }
                     }
                     categoryToDelete = nil
                 }
                 Button("حذف القسم فقط ونقل المحتوى إلى (عام)") {
                     if let target = categoryToDelete {
-                        store.deleteCategory(target, deleteChannelsInside: false)
+                        store.deleteCategory(target, deleteChannelsInside: false, for: selectedType)
                         if selectedGroup == target { selectedGroup = "الكل" }
                     }
                     categoryToDelete = nil
@@ -1432,6 +1739,13 @@ struct AddEditChannelSheet: View {
     @State private var newStreamName = ""
     @State private var newStreamURL = ""
     @State private var episodes: [SeriesEpisode] = []
+    @State private var audioTrackNames: [String] = Array(repeating: "", count: 8)
+    @State private var audioOnly = false
+    @State private var episodeSeason = "1"
+    @State private var episodeNumber = "1"
+    @State private var episodeTitle = ""
+    @State private var episodeURL = ""
+    @State private var episodeThumbnail = ""
     @State private var previewItem: ChannelItem?
 
     var body: some View {
@@ -1465,7 +1779,7 @@ struct AddEditChannelSheet: View {
                 Section(header: Text("2. القسم")) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(store.allAvailableGroups, id: \.self) { existingGrp in
+                            ForEach(store.groups(for: type), id: \.self) { existingGrp in
                                 Button(action: { group = existingGrp }) {
                                     Text(existingGrp)
                                         .font(.caption.bold())
@@ -1498,7 +1812,7 @@ struct AddEditChannelSheet: View {
                 }
 
                 // قسم تعدد الصوت/المعلقين للبث المباشر أو السيرفرات الإضافية للأفلام
-                Section(header: Text(type == .live ? "4. الصوتيات / المعلقين الإضافيين (مثل معلق 1، معلق 2)" : "4. السيرفرات الإضافية (\(extraStreams.count))")) {
+                Section(header: Text("4. مصادر بث بديلة (\(extraStreams.count))")) {
                     ForEach(extraStreams) { st in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1513,23 +1827,48 @@ struct AddEditChannelSheet: View {
                     }
 
                     VStack(spacing: 8) {
-                        TextField(type == .live ? "اسم المعلق / الصوت (مثال: فهد العتيبي)" : "اسم السيرفر (مثال: 4K سريع)", text: $newStreamName)
-                        TextField("رابط الصوت / السيرفر الإضافي", text: $newStreamURL)
+                        TextField("اسم المصدر البديل (مثال: سيرفر احتياطي)", text: $newStreamName)
+                        TextField("رابط البث البديل", text: $newStreamURL)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                         Button {
                             let cleanU = newStreamURL.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !cleanU.isEmpty else { return }
                             let label = newStreamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? (type == .live ? "معلق \(extraStreams.count + 1)" : "سيرفر \(extraStreams.count + 1)")
+                                ? "مصدر بديل \(extraStreams.count + 1)"
                                 : newStreamName
                             extraStreams.append(StreamServerOption(name: label, url: cleanU))
                             newStreamName = ""
                             newStreamURL = ""
                         } label: {
-                            Label(type == .live ? "إضافة صوت معلق" : "إضافة سيرفر", systemImage: "plus.circle.fill")
+                            Label("إضافة مصدر بديل", systemImage: "plus.circle.fill")
                                 .foregroundColor(.purple)
                         }
+                    }
+                }
+
+                if type == .live {
+                    Section(header: Text("أسماء مسارات الصوت التي تحددها أنت")) {
+                        Text("اكتب أسماء المسارات كما تريد أن تظهر للمشاهد. الاختيار الفعلي يتم داخل مشغل كل مستخدم ولا يغيّر صوت بقية المشتركين.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        ForEach(audioTrackNames.indices, id: \.self) { index in
+                            HStack {
+                                TextField("اسم مسار الصوت \(index + 1)", text: $audioTrackNames[index])
+                                Button(role: .destructive) {
+                                    audioTrackNames.remove(at: index)
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        Button {
+                            audioTrackNames.append("")
+                        } label: {
+                            Label("إضافة اسم مسار صوت", systemImage: "plus.circle")
+                        }
+                        Toggle("تشغيل القناة بوضع الصوت فقط افتراضياً", isOn: $audioOnly)
                     }
                 }
 
@@ -1541,8 +1880,58 @@ struct AddEditChannelSheet: View {
                     }
                 }
 
-                if type == .series && !episodes.isEmpty {
-                    Section(header: Text("6. الحلقات المسحوبة (\(episodes.count))")) {
+                if type == .series {
+                    Section(header: Text("6. إضافة موسم وحلقة")) {
+                        HStack {
+                            TextField("رقم الموسم", text: $episodeSeason)
+                                .keyboardType(.numberPad)
+                            TextField("رقم الحلقة", text: $episodeNumber)
+                                .keyboardType(.numberPad)
+                        }
+                        TextField("اسم الحلقة", text: $episodeTitle)
+                        TextField("رابط الحلقة المباشر", text: $episodeURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField("صورة الحلقة (اختياري)", text: $episodeThumbnail)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            let cleanEpisodeURL = episodeURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard let seasonValue = Int(episodeSeason), seasonValue > 0,
+                                  let episodeValue = Int(episodeNumber), episodeValue > 0,
+                                  let parsedURL = URL(string: cleanEpisodeURL),
+                                  ["http", "https"].contains(parsedURL.scheme?.lowercased() ?? "") else { return }
+                            let cleanTitle = episodeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            episodes.append(SeriesEpisode(
+                                season: seasonValue,
+                                episode: episodeValue,
+                                title: cleanTitle.isEmpty ? "الحلقة \(episodeValue)" : cleanTitle,
+                                thumbnail: episodeThumbnail.trimmingCharacters(in: .whitespacesAndNewlines),
+                                url: cleanEpisodeURL
+                            ))
+                            episodes.sort {
+                                $0.season == $1.season ? $0.episode < $1.episode : $0.season < $1.season
+                            }
+                            if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                url = cleanEpisodeURL
+                            }
+                            episodeTitle = ""
+                            episodeURL = ""
+                            episodeThumbnail = ""
+                            episodeNumber = String(episodeValue + 1)
+                        } label: {
+                            Label("إضافة الحلقة", systemImage: "plus.circle.fill")
+                                .foregroundColor(.purple)
+                        }
+                        .disabled(episodeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    Section(header: Text("الحلقات والمواسم (\(episodes.count))")) {
+                        if episodes.isEmpty {
+                            Text("لم تتم إضافة حلقات بعد.")
+                                .foregroundColor(.secondary)
+                        }
                         ForEach(episodes) { ep in
                             HStack(spacing: 10) {
                                 MediaArtworkView(url: ep.thumbnail.isEmpty ? logo : ep.thumbnail, type: .vod, width: 54)
@@ -1561,6 +1950,9 @@ struct AddEditChannelSheet: View {
                                 }
                             }
                         }
+                        .onDelete { offsets in
+                            episodes.remove(atOffsets: offsets)
+                        }
                     }
                 }
 
@@ -1577,7 +1969,9 @@ struct AddEditChannelSheet: View {
                                 plot: plot,
                                 cast: cast,
                                 extraStreams: extraStreams,
-                                episodes: episodes
+                                episodes: episodes,
+                                audioTrackNames: audioTrackNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+                                audioOnly: audioOnly
                             )
                         }) {
                             Label("تشغيل ومشاهدة البث الآن", systemImage: "play.rectangle.fill")
@@ -1598,12 +1992,14 @@ struct AddEditChannelSheet: View {
                             edited.group = group.isEmpty ? "عام" : group
                             edited.logo = logo
                             edited.backdrop = backdrop
-                            edited.url = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                            edited.url = type == .series ? (episodes.first?.url ?? url) : url.trimmingCharacters(in: .whitespacesAndNewlines)
                             edited.type = type
                             edited.plot = plot
                             edited.cast = cast
                             edited.extraStreams = extraStreams
                             edited.episodes = episodes
+                            edited.audioTrackNames = audioTrackNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                            edited.audioOnly = audioOnly
                             store.updateChannel(edited)
                         } else {
                             store.addChannel(
@@ -1611,16 +2007,18 @@ struct AddEditChannelSheet: View {
                                 group: group,
                                 logo: logo,
                                 backdrop: backdrop,
-                                url: url,
+                                url: type == .series ? (episodes.first?.url ?? url) : url,
                                 type: type,
                                 plot: plot,
                                 cast: cast,
-                                extraStreams: extraStreams
+                                extraStreams: extraStreams,
+                                audioTrackNames: audioTrackNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+                                audioOnly: audioOnly
                             )
                         }
                         dismiss()
                     }
-                    .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled((type == .series ? episodes.first?.url ?? url : url).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .onAppear {
@@ -1635,6 +2033,8 @@ struct AddEditChannelSheet: View {
                     cast = ch.cast
                     extraStreams = ch.extraStreams
                     episodes = ch.episodes
+                    audioTrackNames = ch.audioTrackNames
+                    audioOnly = ch.audioOnly
                 } else if !initialGroup.isEmpty {
                     group = initialGroup
                 }
@@ -1739,7 +2139,7 @@ struct SubscribersView: View {
                                 HStack(spacing: 8) {
                                     Button("نسخ Xtream") {
                                         UIPasteboard.general.string = """
-                                        Host: \(store.serverURL)
+                                        Host: \(store.serverURL)?panelId=\(store.currentPanelID)
                                         Username: \(u.username)
                                         Password: \(u.password)
                                         """
@@ -1790,7 +2190,7 @@ struct ToolsView: View {
     @ObservedObject var store: PanelStore
     @State private var importMode = 0
     @State private var stremioManifest = ""
-    @State private var stremioLimit = 15
+    @State private var stremioLimit = 10
     @State private var xtreamHost = ""
     @State private var xtreamUser = ""
     @State private var xtreamPass = ""
@@ -1814,9 +2214,9 @@ struct ToolsView: View {
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
 
-                        Stepper("عدد العناصر لكل قسم: \(stremioLimit)", value: $stremioLimit, in: 5...50, step: 5)
+                        Stepper("عدد العناصر لكل قسم: \(stremioLimit)", value: $stremioLimit, in: 1...50, step: 1)
 
-                        Text("يجلب الأفلام والمسلسلات مع البوستر، الوصف، الحلقات، الترجمات، وحتى 15 سيرفر لكل عمل.")
+                        Text("يجلب الأفلام والمسلسلات مع البوستر والوصف والحلقات والترجمات، وحتى 10 سيرفرات لكل عمل.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
 
@@ -2036,6 +2436,79 @@ struct PanelManagerSheet: View {
     }
 }
 
+
+struct AudioLibraryView: View {
+    @State private var urlText = ""
+    @State private var title = ""
+    @State private var player: AVPlayer?
+    @State private var currentURL = ""
+    @State private var errorText = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("تشغيل رابط صوتي")) {
+                    TextField("اسم المقطع (اختياري)", text: $title)
+                    TextField("رابط MP3 / M4A / AAC / WAV / FLAC / OGG أو بث صوتي", text: $urlText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    Button {
+                        playAudio()
+                    } label: {
+                        Label("تشغيل الصوت فقط", systemImage: "play.fill")
+                    }
+                    .disabled(urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if !errorText.isEmpty {
+                        Text(errorText).font(.caption).foregroundColor(.red)
+                    }
+                }
+                if !currentURL.isEmpty {
+                    Section(header: Text("المشغل")) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "waveform")
+                                .font(.largeTitle)
+                                .foregroundColor(.purple)
+                            VStack(alignment: .leading) {
+                                Text(title.isEmpty ? "مقطع صوتي" : title).font(.headline)
+                                Text("وضع صوت فقط — لا يتم عرض الفيديو")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                        HStack {
+                            Button { player?.play() } label: { Label("تشغيل", systemImage: "play.fill") }
+                            Button { player?.pause() } label: { Label("إيقاف مؤقت", systemImage: "pause.fill") }
+                            Button {
+                                player?.pause()
+                                player = nil
+                                currentURL = ""
+                            } label: { Label("إيقاف", systemImage: "stop.fill") }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("الصوتيات")
+            .onDisappear { player?.pause() }
+        }
+    }
+
+    private func playAudio() {
+        let clean = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: clean), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            errorText = "أدخل رابط HTTP أو HTTPS صالحاً."
+            return
+        }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        player?.pause()
+        player = AVPlayer(url: url)
+        currentURL = clean
+        errorText = ""
+        player?.play()
+    }
+}
+
 // MARK: - Helper Views & Enhanced Stream Player
 struct StatBox: View {
     let title: String
@@ -2064,13 +2537,16 @@ struct StreamPlayerView: View {
     @State private var currentStreamURL: String = ""
     @State private var selectedEpisodeIndex: Int = 0
     @State private var playerError: String?
+    @State private var isAudioOnly = false
+    @State private var audioTrackOptions: [AVMediaSelectionOption] = []
+    @State private var selectedAudioIndex = 0
 
     var availableStreams: [StreamServerOption] {
         if item.type == .series, !item.episodes.isEmpty, item.episodes.indices.contains(selectedEpisodeIndex) {
             let ep = item.episodes[selectedEpisodeIndex]
             return ep.servers.isEmpty ? [StreamServerOption(name: "الرابط الأساسي", url: ep.url)] : ep.servers
         }
-        var list = [StreamServerOption(name: item.type == .live ? "الصوت الأساسي" : "السيرفر الأساسي", url: item.url)]
+        var list = [StreamServerOption(name: "المصدر الأساسي", url: item.url)]
         for extra in item.extraStreams where extra.url != item.url {
             list.append(extra)
         }
@@ -2082,7 +2558,15 @@ struct StreamPlayerView: View {
             ZStack {
                 Color.black
                 if let player {
-                    VideoPlayer(player: player)
+                    if isAudioOnly || item.audioOnly {
+                        VStack(spacing: 12) {
+                            MediaArtworkView(url: item.logo, type: item.type, width: 112)
+                            Text("تشغيل صوت فقط").font(.headline).foregroundColor(.white)
+                            Text(item.name).font(.caption).foregroundColor(.white.opacity(0.75))
+                        }
+                    } else {
+                        VideoPlayer(player: player)
+                    }
                 }
                 if let playerError {
                     VStack(spacing: 8) {
@@ -2117,6 +2601,26 @@ struct StreamPlayerView: View {
                         }
                     }
 
+                    if item.type == .live {
+                        Toggle("صوت فقط لهذا التشغيل", isOn: $isAudioOnly)
+                            .tint(.purple)
+                        if !audioTrackOptions.isEmpty {
+                            Text("مسار الصوت")
+                                .font(.subheadline.bold())
+                            Picker("مسار الصوت", selection: $selectedAudioIndex) {
+                                ForEach(audioTrackOptions.indices, id: \\.self) { index in
+                                    Text(index < item.audioTrackNames.count && !item.audioTrackNames[index].isEmpty
+                                         ? item.audioTrackNames[index]
+                                         : (audioTrackOptions[index].displayName.isEmpty ? "مسار الصوت \\(index + 1)" : audioTrackOptions[index].displayName))
+                                        .tag(index)
+                                }
+                            }
+                            .onChange(of: selectedAudioIndex) { _, newValue in
+                                selectAudioTrack(at: newValue)
+                            }
+                        }
+                    }
+
                     // أزرار تبديل المعلقين أو السيرفرات
                     if availableStreams.count > 1 {
                         Text(item.type == .live ? "اختر المعلق / الصوت:" : "اختر السيرفر (\(availableStreams.count)):")
@@ -2128,7 +2632,7 @@ struct StreamPlayerView: View {
                                     Button {
                                         playStream(urlString: st.url)
                                     } label: {
-                                        Text(st.name)
+                                        Text([st.name, st.quality, st.language].filter { !$0.isEmpty }.joined(separator: " · "))
                                             .font(.caption.bold())
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
@@ -2183,6 +2687,7 @@ struct StreamPlayerView: View {
         .onAppear {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try? AVAudioSession.sharedInstance().setActive(true)
+            isAudioOnly = item.audioOnly
             let initialURL = (item.type == .series ? item.episodes.first?.url : nil) ?? item.url
             playStream(urlString: initialURL)
         }
@@ -2207,6 +2712,20 @@ struct StreamPlayerView: View {
         ]
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let playerItem = AVPlayerItem(asset: asset)
+        Task {
+            do {
+                let group = try await asset.loadMediaSelectionGroup(for: .audible)
+                await MainActor.run {
+                    self.audioTrackOptions = group?.options ?? []
+                    self.selectedAudioIndex = 0
+                    if let group, let first = group.options.first {
+                        playerItem.select(first, in: group)
+                    }
+                }
+            } catch {
+                await MainActor.run { self.audioTrackOptions = [] }
+            }
+        }
 
         if player == nil {
             let p = AVPlayer(playerItem: playerItem)
@@ -2217,4 +2736,11 @@ struct StreamPlayerView: View {
             player?.play()
         }
     }
+    private func selectAudioTrack(at index: Int) {
+        guard let currentItem = player?.currentItem,
+              let group = currentItem.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
+              audioTrackOptions.indices.contains(index) else { return }
+        currentItem.select(audioTrackOptions[index], in: group)
+    }
+
 }
