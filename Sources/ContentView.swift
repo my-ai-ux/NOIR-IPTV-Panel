@@ -2601,23 +2601,21 @@ struct StreamPlayerView: View {
                         }
                     }
 
-                    if item.type == .live {
-                        Toggle("صوت فقط لهذا التشغيل", isOn: $isAudioOnly)
-                            .tint(.purple)
-                        if !audioTrackOptions.isEmpty {
-                            Text("مسار الصوت")
-                                .font(.subheadline.bold())
-                            Picker("مسار الصوت", selection: $selectedAudioIndex) {
-                                ForEach(audioTrackOptions.indices, id: \\.self) { index in
-                                    Text(index < item.audioTrackNames.count && !item.audioTrackNames[index].isEmpty
-                                         ? item.audioTrackNames[index]
-                                         : (audioTrackOptions[index].displayName.isEmpty ? "مسار الصوت \\(index + 1)" : audioTrackOptions[index].displayName))
-                                        .tag(index)
-                                }
+                    Toggle("صوت فقط لهذا التشغيل", isOn: $isAudioOnly)
+                        .tint(.purple)
+                    if !audioTrackOptions.isEmpty {
+                        Text("مسار الصوت")
+                            .font(.subheadline.bold())
+                        Picker("مسار الصوت", selection: $selectedAudioIndex) {
+                            ForEach(audioTrackOptions.indices, id: \.self) { index in
+                                Text(index < item.audioTrackNames.count && !item.audioTrackNames[index].isEmpty
+                                     ? item.audioTrackNames[index]
+                                     : (audioTrackOptions[index].displayName.isEmpty ? "مسار الصوت \(index + 1)" : audioTrackOptions[index].displayName))
+                                    .tag(index)
                             }
-                            .onChange(of: selectedAudioIndex) { _, newValue in
-                                selectAudioTrack(at: newValue)
-                            }
+                        }
+                        .onChange(of: selectedAudioIndex) { _, newValue in
+                            selectAudioTrack(at: newValue)
                         }
                     }
 
