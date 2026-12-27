@@ -690,7 +690,7 @@ class PanelStore: ObservableObject {
                 let finalGroup = cleanGroup.isEmpty ? "مستورد" : cleanGroup
                 registerCategory(finalGroup, for: detectedType)
                 let displayName = currentName.isEmpty ? "عنصر \(importedCount + 1)" : currentName
-                let episodePattern = #"^(.*?)\\s+-\\s+S(\\d+)E(\\d+)(?:\\s*\\((.*)\\))?$"#
+                let episodePattern = #"^(.*?)\s+-\s+S(\d+)E(\d+)(?:\s*\((.*)\))?$"#
                 let episodeRegex = try? NSRegularExpression(pattern: episodePattern, options: [.caseInsensitive])
                 let episodeRange = NSRange(displayName.startIndex..., in: displayName)
 
