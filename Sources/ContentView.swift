@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import UIKit
+import Security
 
 @main
 struct NOIRPanelApp: App {
@@ -182,7 +183,11 @@ class PanelStore: ObservableObject {
 
     private var isLoadingLocal = false
     let serverURL = "https://noir-server.mkdos101.workers.dev"
-    let adminKey = "NoirServer_2026_Key"
+    @Published var adminKey: String = KeychainStore.load(service: "com.noir.iptvpanel", account: "cloud-admin-key") ?? "" {
+        didSet {
+            KeychainStore.save(adminKey, service: "com.noir.iptvpanel", account: "cloud-admin-key")
+        }
+    }
 
     init() {
         loadPanelsList()
@@ -1110,6 +1115,37 @@ class PanelStore: ObservableObject {
     }
 }
 
+// MARK: - Secure Keychain Storage
+enum KeychainStore {
+    static func load(service: String, account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ value: String, service: String, account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(base as CFDictionary)
+        guard !value.isEmpty else { return }
+        var item = base
+        item[kSecValueData as String] = Data(value.utf8)
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(item as CFDictionary, nil)
+    }
+}
+
 // MARK: - Main Tab View
 struct ContentView: View {
     @ObservedObject var store: PanelStore
@@ -1135,8 +1171,54 @@ struct ContentView: View {
                 .tabItem {
                     Label("الصوتيات", systemImage: "waveform")
                 }
+
+            AdminConnectionSettingsView(store: store)
+                .tabItem {
+                    Label("الإعدادات", systemImage: "gearshape.fill")
+                }
         }
         .accentColor(Color(red: 0.65, green: 0.35, blue: 0.98))
+    }
+}
+
+// MARK: - Cloud Admin Connection Settings
+struct AdminConnectionSettingsView: View {
+    @ObservedObject var store: PanelStore
+    @State private var draftKey = ""
+    @State private var savedMessage = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("اتصال سيرفر NOIR") {
+                    Text("أدخل مفتاح الإدارة الذي ضبطته في Cloudflare Worker. يُحفظ على الجهاز داخل Keychain ولا يُضمّن في ملفات التطبيق.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    SecureField("مفتاح الإدارة", text: $draftKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("حفظ المفتاح") {
+                        store.adminKey = draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                        store.fetchPanels()
+                        savedMessage = store.adminKey.isEmpty ? "تم مسح المفتاح؛ المزامنة السحابية متوقفة." : "تم حفظ المفتاح على هذا الجهاز."
+                    }
+                    .disabled(draftKey == store.adminKey)
+                    if !savedMessage.isEmpty {
+                        Text(savedMessage).font(.caption).foregroundColor(.secondary)
+                    }
+                    Text(store.adminKey.isEmpty ? "غير متصل — الحفظ محلي فقط" : "تم إعداد مفتاح الاتصال")
+                        .font(.caption)
+                        .foregroundColor(store.adminKey.isEmpty ? .orange : .green)
+                }
+                Section("معلومات الأمان") {
+                    Text("إذا كان مفتاح سابق قد نُشر داخل مستودع عام، غيّره في إعدادات Cloudflare Worker قبل استخدام المفتاح الجديد هنا.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("الإعدادات")
+            .onAppear { draftKey = store.adminKey }
+        }
     }
 }
 
