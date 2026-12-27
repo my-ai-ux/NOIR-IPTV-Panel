@@ -180,6 +180,7 @@ class PanelStore: ObservableObject {
     @Published var isSyncing = false
     @Published var syncStatus = "جاهز للمزامنة"
     @Published var panelStatus = ""
+    @Published var cloudStatsSummary = ""
 
     private var isLoadingLocal = false
     let serverURL = "https://noir-server.mkdos101.workers.dev"
@@ -215,6 +216,33 @@ class PanelStore: ObservableObject {
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
         return request
+    }
+
+    // MARK: - إحصائيات اللوحة من السيرفر
+    func fetchCloudStats() {
+        guard let encodedID = currentPanelID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let request = authorizedRequest(path: "/api/stats?panelId=\(encodedID)") else {
+            cloudStatsSummary = "الإحصائيات السحابية غير مهيأة"
+            return
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            Task { @MainActor in
+                guard let data,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200,
+                      error == nil,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let content = json["content"] as? [String: Any],
+                      let subscribers = json["subscribers"] as? [String: Any] else {
+                    self.cloudStatsSummary = "تعذر تحديث إحصائيات السيرفر"
+                    return
+                }
+                let episodes = content["episodes"] as? Int ?? 0
+                let activeUsers = subscribers["active"] as? Int ?? 0
+                let totalUsers = subscribers["total"] as? Int ?? 0
+                self.cloudStatsSummary = "السيرفر: \(episodes) حلقة · \(activeUsers)/\(totalUsers) مشترك نشط"
+            }
+        }.resume()
     }
 
     // MARK: - إدارة اللوحات المستقلة (محلي + سحابي)
@@ -1010,6 +1038,7 @@ class PanelStore: ObservableObject {
                 self.isSyncing = false
                 if let http = response as? HTTPURLResponse, http.statusCode == 200, error == nil {
                     self.syncStatus = "تم تحديث \(self.currentPanel.name) ✓"
+                    self.fetchCloudStats()
                 } else {
                     let serverMessage = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     self.syncStatus = serverMessage.isEmpty ? "فشل رفع اللوحة" : "فشل الرفع: \(serverMessage)"
@@ -1389,6 +1418,14 @@ struct ContentManagerView: View {
                     StatBox(title: "شغال", value: "\(store.channels.filter { $0.health == .online }.count)", color: .green)
                 }
                 .padding(.horizontal)
+
+                if !store.cloudStatsSummary.isEmpty {
+                    Text(store.cloudStatsSummary)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                }
 
                 Picker("النوع", selection: $selectedTypeFilter) {
                     ForEach(typeFilters, id: \.self) { t in
