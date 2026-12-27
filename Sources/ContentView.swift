@@ -689,13 +689,59 @@ class PanelStore: ObservableObject {
 
                 let finalGroup = cleanGroup.isEmpty ? "مستورد" : cleanGroup
                 registerCategory(finalGroup, for: detectedType)
-                channels.append(ChannelItem(
-                    name: currentName.isEmpty ? "عنصر \(importedCount + 1)" : currentName,
-                    group: finalGroup,
-                    logo: currentLogo,
-                    url: trimmed,
-                    type: detectedType
-                ))
+                let displayName = currentName.isEmpty ? "عنصر \(importedCount + 1)" : currentName
+                let episodePattern = #"^(.*?)\\s+-\\s+S(\\d+)E(\\d+)(?:\\s*\\((.*)\\))?$"#
+                let episodeRegex = try? NSRegularExpression(pattern: episodePattern, options: [.caseInsensitive])
+                let episodeRange = NSRange(displayName.startIndex..., in: displayName)
+
+                if detectedType == .series,
+                   let match = episodeRegex?.firstMatch(in: displayName, range: episodeRange),
+                   let seriesNameRange = Range(match.range(at: 1), in: displayName),
+                   let seasonRange = Range(match.range(at: 2), in: displayName),
+                   let episodeNumberRange = Range(match.range(at: 3), in: displayName),
+                   let seasonNumber = Int(displayName[seasonRange]),
+                   let episodeNumber = Int(displayName[episodeNumberRange]) {
+                    let episodeTitle: String
+                    if match.range(at: 4).location != NSNotFound,
+                       let titleRange = Range(match.range(at: 4), in: displayName) {
+                        episodeTitle = String(displayName[titleRange])
+                    } else {
+                        episodeTitle = "الحلقة \(episodeNumber)"
+                    }
+                    let seriesName = String(displayName[seriesNameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let episode = SeriesEpisode(
+                        season: seasonNumber,
+                        episode: episodeNumber,
+                        title: episodeTitle,
+                        thumbnail: currentLogo,
+                        url: trimmed
+                    )
+                    if let existingIndex = channels.firstIndex(where: {
+                        $0.type == .series && $0.group == finalGroup && $0.name == seriesName
+                    }) {
+                        channels[existingIndex].episodes.append(episode)
+                        channels[existingIndex].episodes.sort {
+                            $0.season == $1.season ? $0.episode < $1.episode : $0.season < $1.season
+                        }
+                    } else {
+                        channels.append(ChannelItem(
+                            name: seriesName.isEmpty ? displayName : seriesName,
+                            group: finalGroup,
+                            logo: currentLogo,
+                            url: trimmed,
+                            type: .series,
+                            episodes: [episode]
+                        ))
+                    }
+                } else {
+                    channels.append(ChannelItem(
+                        name: displayName,
+                        group: finalGroup,
+                        logo: currentLogo,
+                        url: trimmed,
+                        type: detectedType
+                    ))
+                }
                 importedCount += 1
                 currentName = ""
                 currentLogo = ""
