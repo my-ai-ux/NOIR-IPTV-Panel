@@ -1487,6 +1487,11 @@ struct AddEditChannelSheet: View {
     @State private var episodes: [SeriesEpisode] = []
     @State private var audioTrackNames: [String] = Array(repeating: "", count: 8)
     @State private var audioOnly = false
+    @State private var episodeSeason = "1"
+    @State private var episodeNumber = "1"
+    @State private var episodeTitle = ""
+    @State private var episodeURL = ""
+    @State private var episodeThumbnail = ""
     @State private var previewItem: ChannelItem?
 
     var body: some View {
@@ -1520,7 +1525,7 @@ struct AddEditChannelSheet: View {
                 Section(header: Text("2. القسم")) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(store.allAvailableGroups, id: \.self) { existingGrp in
+                            ForEach(store.channels.filter { $0.type == type }.map { $0.group }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.sorted(), id: \.self) { existingGrp in
                                 Button(action: { group = existingGrp }) {
                                     Text(existingGrp)
                                         .font(.caption.bold())
@@ -1608,8 +1613,58 @@ struct AddEditChannelSheet: View {
                     }
                 }
 
-                if type == .series && !episodes.isEmpty {
-                    Section(header: Text("6. الحلقات المسحوبة (\(episodes.count))")) {
+                if type == .series {
+                    Section(header: Text("6. إضافة موسم وحلقة")) {
+                        HStack {
+                            TextField("رقم الموسم", text: $episodeSeason)
+                                .keyboardType(.numberPad)
+                            TextField("رقم الحلقة", text: $episodeNumber)
+                                .keyboardType(.numberPad)
+                        }
+                        TextField("اسم الحلقة", text: $episodeTitle)
+                        TextField("رابط الحلقة المباشر", text: $episodeURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField("صورة الحلقة (اختياري)", text: $episodeThumbnail)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            let cleanEpisodeURL = episodeURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard let seasonValue = Int(episodeSeason), seasonValue > 0,
+                                  let episodeValue = Int(episodeNumber), episodeValue > 0,
+                                  let parsedURL = URL(string: cleanEpisodeURL),
+                                  ["http", "https"].contains(parsedURL.scheme?.lowercased() ?? "") else { return }
+                            let cleanTitle = episodeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            episodes.append(SeriesEpisode(
+                                season: seasonValue,
+                                episode: episodeValue,
+                                title: cleanTitle.isEmpty ? "الحلقة \(episodeValue)" : cleanTitle,
+                                thumbnail: episodeThumbnail.trimmingCharacters(in: .whitespacesAndNewlines),
+                                url: cleanEpisodeURL
+                            ))
+                            episodes.sort {
+                                $0.season == $1.season ? $0.episode < $1.episode : $0.season < $1.season
+                            }
+                            if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                url = cleanEpisodeURL
+                            }
+                            episodeTitle = ""
+                            episodeURL = ""
+                            episodeThumbnail = ""
+                            episodeNumber = String(episodeValue + 1)
+                        } label: {
+                            Label("إضافة الحلقة", systemImage: "plus.circle.fill")
+                                .foregroundColor(.purple)
+                        }
+                        .disabled(episodeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    Section(header: Text("الحلقات والمواسم (\(episodes.count))")) {
+                        if episodes.isEmpty {
+                            Text("لم تتم إضافة حلقات بعد.")
+                                .foregroundColor(.secondary)
+                        }
                         ForEach(episodes) { ep in
                             HStack(spacing: 10) {
                                 MediaArtworkView(url: ep.thumbnail.isEmpty ? logo : ep.thumbnail, type: .vod, width: 54)
@@ -1627,6 +1682,9 @@ struct AddEditChannelSheet: View {
                                         .foregroundColor(.cyan)
                                 }
                             }
+                        }
+                        .onDelete { offsets in
+                            episodes.remove(atOffsets: offsets)
                         }
                     }
                 }
@@ -1667,7 +1725,7 @@ struct AddEditChannelSheet: View {
                             edited.group = group.isEmpty ? "عام" : group
                             edited.logo = logo
                             edited.backdrop = backdrop
-                            edited.url = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                            edited.url = type == .series ? (episodes.first?.url ?? url) : url.trimmingCharacters(in: .whitespacesAndNewlines)
                             edited.type = type
                             edited.plot = plot
                             edited.cast = cast
@@ -1682,7 +1740,7 @@ struct AddEditChannelSheet: View {
                                 group: group,
                                 logo: logo,
                                 backdrop: backdrop,
-                                url: url,
+                                url: type == .series ? (episodes.first?.url ?? url) : url,
                                 type: type,
                                 plot: plot,
                                 cast: cast,
@@ -1693,7 +1751,7 @@ struct AddEditChannelSheet: View {
                         }
                         dismiss()
                     }
-                    .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled((type == .series ? episodes.first?.url ?? url : url).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .onAppear {
