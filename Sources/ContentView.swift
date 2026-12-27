@@ -633,57 +633,7 @@ class PanelStore: ObservableObject {
     }
 
     // MARK: - تحليل M3U و Xtream
-    func importM3U(rawText: String, defaultType: MediaType = .live) -> Int {
-        let lines = rawText.components(separatedBy: .newlines)
-        var currentName = ""
-        var currentGroup = "مستورد"
-        var currentLogo = ""
-        var importedCount = 0
-
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("#EXTINF:") {
-                if let commaRange = trimmed.range(of: ",", options: .backwards) {
-                    currentName = String(trimmed[commaRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                }
-                if let grp = extractAttribute(from: trimmed, key: "group-title") {
-                    currentGroup = grp.isEmpty ? "مستورد" : grp
-                }
-                if let lg = extractAttribute(from: trimmed, key: "tvg-logo") {
-                    currentLogo = lg
-                }
-            } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-                registerCategory(currentGroup, for: detectedType)
-                let detectedType: MediaType
-                if trimmed.contains("/movie/") || trimmed.hasSuffix(".mp4") || trimmed.hasSuffix(".mkv") {
-                    detectedType = .vod
-                } else if trimmed.contains("/series/") {
-                    detectedType = .series
-                } else {
-                    detectedType = defaultType
-                }
-
-                let item = ChannelItem(
-                    name: currentName.isEmpty ? "قناة \(importedCount + 1)" : currentName,
-                    group: currentGroup,
-                    logo: currentLogo,
-                    url: trimmed,
-                    type: detectedType
-                )
-                channels.append(item)
-                importedCount += 1
-                currentName = ""
-                currentLogo = ""
-            }
-        }
-        if importedCount > 0 {
-            save()
-            syncToCloud()
-        }
-        return importedCount
-    }
-
-    func importFromM3UURL(
+    func importFromM3UURL(    func importFromM3UURL(
         _ urlString: String,
         sourceType: String = "M3U",
         sourceName: String = "قائمة M3U",
@@ -732,7 +682,17 @@ class PanelStore: ObservableObject {
         let u = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let p = password.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let m3uLink = "\(cleanHost)/get.php?username=\(u)&password=\(p)&type=m3u_plus&output=ts"
+        var components = URLComponents(string: "\(cleanHost)/get.php")
+        components?.queryItems = [
+            URLQueryItem(name: "username", value: u),
+            URLQueryItem(name: "password", value: p),
+            URLQueryItem(name: "type", value: "m3u_plus"),
+            URLQueryItem(name: "output", value: "ts")
+        ]
+        guard let m3uLink = components?.url?.absoluteString else {
+            completion("تعذر تكوين رابط Xtream")
+            return
+        }
         importFromM3UURL(
             m3uLink,
             sourceType: "Xtream",
@@ -866,6 +826,8 @@ class PanelStore: ObservableObject {
                     "url": ch.url, "type": ch.type.serverCode,
                     "plot": ch.plot, "cast": ch.cast, "rating": ch.rating,
                     "year": ch.year,
+                    "audioTrackNames": ch.audioTrackNames,
+                    "audioOnly": ch.audioOnly,
                     "extraStreams": ch.extraStreams.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
                     "subtitles": ch.subtitles.map { ["lang": $0.lang, "url": $0.url] },
                     "episodes": ch.episodes.map { [
@@ -952,6 +914,8 @@ class PanelStore: ObservableObject {
                         let cast = dict["cast"] as? String ?? ""
                         let rating = dict["rating"] as? String ?? ""
                         let year = dict["year"] as? String ?? ""
+                        let audioTrackNames = dict["audioTrackNames"] as? [String] ?? []
+                        let audioOnly = dict["audioOnly"] as? Bool ?? false
 
                         let extras = (dict["extraStreams"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
                             guard let u = s["url"] as? String else { return nil }
@@ -983,7 +947,8 @@ class PanelStore: ObservableObject {
                             name: name, group: group, logo: logo, backdrop: backdrop, url: streamUrl,
                             type: MediaType.fromServer(typeStr), plot: plot,
                             cast: cast, rating: rating, year: year,
-                            extraStreams: extras, subtitles: subs, episodes: episodes
+                            extraStreams: extras, subtitles: subs, episodes: episodes,
+                            audioTrackNames: audioTrackNames, audioOnly: audioOnly
                         )
                     }
                 }
@@ -1636,8 +1601,21 @@ struct AddEditChannelSheet: View {
                         Text("اكتب أسماء المسارات كما تريد أن تظهر للمشاهد. الاختيار الفعلي يتم داخل مشغل كل مستخدم ولا يغيّر صوت بقية المشتركين.")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        ForEach(0..<8, id: \\.self) { index in
-                            TextField("اسم مسار الصوت \(index + 1)", text: $audioTrackNames[index])
+                        ForEach(audioTrackNames.indices, id: \.self) { index in
+                            HStack {
+                                TextField("اسم مسار الصوت \(index + 1)", text: $audioTrackNames[index])
+                                Button(role: .destructive) {
+                                    audioTrackNames.remove(at: index)
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        Button {
+                            audioTrackNames.append("")
+                        } label: {
+                            Label("إضافة اسم مسار صوت", systemImage: "plus.circle")
                         }
                         Toggle("تشغيل القناة بوضع الصوت فقط افتراضياً", isOn: $audioOnly)
                     }
@@ -1804,7 +1782,7 @@ struct AddEditChannelSheet: View {
                     cast = ch.cast
                     extraStreams = ch.extraStreams
                     episodes = ch.episodes
-                    audioTrackNames = Array(ch.audioTrackNames.prefix(8)) + Array(repeating: "", count: max(0, 8 - ch.audioTrackNames.count))
+                    audioTrackNames = ch.audioTrackNames
                     audioOnly = ch.audioOnly
                 } else if !initialGroup.isEmpty {
                     group = initialGroup
