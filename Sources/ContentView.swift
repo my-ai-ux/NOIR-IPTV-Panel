@@ -338,6 +338,7 @@ class PanelStore: ObservableObject {
         currentPanelID = id
         UserDefaults.standard.set(id, forKey: "noir_v5_current_panel")
         loadPanelData(id: id)
+        fetchCloudStats()
         if pull { pullFromCloud() }
     }
 
@@ -1599,6 +1600,7 @@ struct ContentManagerView: View {
             .sheet(item: $playingItem) { item in
                 StreamPlayerView(item: item)
             }
+            .onAppear { store.fetchCloudStats() }
         }
     }
 
