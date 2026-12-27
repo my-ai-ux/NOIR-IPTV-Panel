@@ -483,21 +483,25 @@ class PanelStore: ObservableObject {
                             "https://v3-cinemeta.strem.io/meta/\(type)/\(itemId).json"
                         ]
 
-                        for mSrc in metaSources {
-                            if let metaURL = URL(string: mSrc),
-                               let (metaData, _) = try? await URLSession.shared.data(from: metaURL),
-                               let metaWrapper = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
-                               let fullMeta = metaWrapper["meta"] as? [String: Any] {
+                        let needsMetadataFallback = poster.isEmpty || plot.isEmpty || (type == "series" && rawVideos.isEmpty)
+                        if needsMetadataFallback {
+                            for mSrc in metaSources {
+                                if let metaURL = URL(string: mSrc),
+                                   let (metaData, _) = try? await URLSession.shared.data(from: metaURL),
+                                   let metaWrapper = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
+                                   let fullMeta = metaWrapper["meta"] as? [String: Any] {
 
-                                if let n = fullMeta["name"] as? String, !n.isEmpty { itemName = n }
-                                if let p = fullMeta["poster"] as? String, !p.isEmpty { poster = p }
-                                if let bg = fullMeta["background"] as? String, !bg.isEmpty { backdrop = bg }
-                                if let d = fullMeta["description"] as? String, !d.isEmpty { plot = d }
-                                if let c = fullMeta["cast"] as? [String], !c.isEmpty { castList = c.joined(separator: "، ") }
-                                if let r = fullMeta["imdbRating"] as? String, !r.isEmpty { rating = r }
-                                if let y = fullMeta["releaseInfo"] as? String, !y.isEmpty { year = y }
-                                if rawVideos.isEmpty, let vids = fullMeta["videos"] as? [[String: Any]] {
-                                    rawVideos = vids
+                                    if let n = fullMeta["name"] as? String, !n.isEmpty { itemName = n }
+                                    if let p = fullMeta["poster"] as? String, !p.isEmpty { poster = p }
+                                    if let bg = fullMeta["background"] as? String, !bg.isEmpty { backdrop = bg }
+                                    if let d = fullMeta["description"] as? String, !d.isEmpty { plot = d }
+                                    if let c = fullMeta["cast"] as? [String], !c.isEmpty { castList = c.joined(separator: "، ") }
+                                    if let r = fullMeta["imdbRating"] as? String, !r.isEmpty { rating = r }
+                                    if let y = fullMeta["releaseInfo"] as? String, !y.isEmpty { year = y }
+                                    if rawVideos.isEmpty, let vids = fullMeta["videos"] as? [[String: Any]] {
+                                        rawVideos = vids
+                                    }
+                                    if !rawVideos.isEmpty { break }
                                 }
                             }
                         }
@@ -520,7 +524,9 @@ class PanelStore: ObservableObject {
                                     if let link = st["url"] as? String {
                                         let rawTitle = (st["title"] as? String) ?? (st["name"] as? String) ?? "سيرفر \(index + 1)"
                                         let cleanTitle = rawTitle.components(separatedBy: .newlines).first ?? "سيرفر \(index + 1)"
-                                        foundServers.append(StreamServerOption(name: "سيرفر \(index + 1) · \(cleanTitle)", url: link))
+                                        let hints = st["behaviorHints"] as? [String: Any] ?? [:]
+                                        let quality = (st["quality"] as? String) ?? (hints["filename"] as? String) ?? ""
+                                        foundServers.append(StreamServerOption(name: "سيرفر \(index + 1) · \(cleanTitle)", url: link, quality: quality))
                                     }
                                 }
                             }
