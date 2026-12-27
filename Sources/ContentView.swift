@@ -56,6 +56,7 @@ struct StreamServerOption: Codable, Equatable, Identifiable {
     var name: String      // اسم السيرفر أو المعلق (مثلاً: 4K TorBox أو فهد العتيبي)
     var url: String
     var quality: String = ""
+    var language: String = ""
 }
 
 struct SubtitleTrack: Codable, Equatable, Identifiable {
@@ -526,7 +527,13 @@ class PanelStore: ObservableObject {
                                         let cleanTitle = rawTitle.components(separatedBy: .newlines).first ?? "سيرفر \(index + 1)"
                                         let hints = st["behaviorHints"] as? [String: Any] ?? [:]
                                         let quality = (st["quality"] as? String) ?? (hints["filename"] as? String) ?? ""
-                                        foundServers.append(StreamServerOption(name: "سيرفر \(index + 1) · \(cleanTitle)", url: link, quality: quality))
+                                        let language = (st["language"] as? String) ?? (st["lang"] as? String) ?? ""
+                                        foundServers.append(StreamServerOption(
+                                            name: "سيرفر \(index + 1) · \(cleanTitle)",
+                                            url: link,
+                                            quality: quality,
+                                            language: language
+                                        ))
                                     }
                                 }
                             }
@@ -562,7 +569,7 @@ class PanelStore: ObservableObject {
                                     cast: castList,
                                     rating: rating,
                                     year: year,
-                                    extraStreams: servers,
+                                    extraStreams: Array(servers.dropFirst()),
                                     subtitles: subs
                                 )
                                 self.channels.insert(newMovie, at: 0)
@@ -828,13 +835,13 @@ class PanelStore: ObservableObject {
                     "year": ch.year,
                     "audioTrackNames": ch.audioTrackNames,
                     "audioOnly": ch.audioOnly,
-                    "extraStreams": ch.extraStreams.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
+                    "extraStreams": ch.extraStreams.map { ["name": $0.name, "url": $0.url, "quality": $0.quality, "language": $0.language] },
                     "subtitles": ch.subtitles.map { ["lang": $0.lang, "url": $0.url] },
                     "episodes": ch.episodes.map { [
                         "season": $0.season, "episode": $0.episode,
                         "title": $0.title, "overview": $0.overview,
                         "thumbnail": $0.thumbnail, "url": $0.url,
-                        "servers": $0.servers.map { ["name": $0.name, "url": $0.url, "quality": $0.quality] },
+                        "servers": $0.servers.map { ["name": $0.name, "url": $0.url, "quality": $0.quality, "language": $0.language] },
                         "subtitles": $0.subtitles.map { ["lang": $0.lang, "url": $0.url] }
                     ] }
                 ] as [String: Any]
@@ -919,7 +926,7 @@ class PanelStore: ObservableObject {
 
                         let extras = (dict["extraStreams"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
                             guard let u = s["url"] as? String else { return nil }
-                            return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "")
+                            return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "", language: s["language"] as? String ?? "")
                         }
 
                         let subs = (dict["subtitles"] as? [[String: Any]] ?? []).compactMap { s -> SubtitleTrack? in
@@ -931,7 +938,7 @@ class PanelStore: ObservableObject {
                             guard let episodeURL = item["url"] as? String else { return nil }
                             let epServers = (item["servers"] as? [[String: Any]] ?? []).compactMap { s -> StreamServerOption? in
                                 guard let u = s["url"] as? String else { return nil }
-                                return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "")
+                                return StreamServerOption(name: s["name"] as? String ?? "سيرفر", url: u, quality: s["quality"] as? String ?? "", language: s["language"] as? String ?? "")
                             }
                             return SeriesEpisode(
                                 season: item["season"] as? Int ?? 1,
@@ -2381,7 +2388,7 @@ struct StreamPlayerView: View {
                                     Button {
                                         playStream(urlString: st.url)
                                     } label: {
-                                        Text(st.name)
+                                        Text([st.name, st.quality, st.language].filter { !$0.isEmpty }.joined(separator: " · "))
                                             .font(.caption.bold())
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
