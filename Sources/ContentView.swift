@@ -427,7 +427,7 @@ class PanelStore: ObservableObject {
         }
     }
 
-    // MARK: - سحب ستريمو المطور (عربي + حلقات بصورها ووصفها + 15 سيرفر + ترجمة)
+    // MARK: - سحب Stremio للأفلام والمسلسلات (حتى 10 روابط لكل عمل)
     func importFromStremioAddon(manifestURL: String, maxItemsPerCatalog: Int = 20, completion: @escaping (String) -> Void) {
         var clean = manifestURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("stremio://") {
@@ -502,7 +502,7 @@ class PanelStore: ObservableObject {
                             }
                         }
 
-                        // دالة مساعدة لسحب أكثر من 10 سيرفرات + الترجمات
+                        // جلب حتى 10 روابط مباشرة والترجمات التي ترجعها الإضافة
                         func fetchServersAndSubs(streamPath: String) async -> ([StreamServerOption], [SubtitleTrack]) {
                             var foundServers: [StreamServerOption] = []
                             var foundSubs: [SubtitleTrack] = []
@@ -589,7 +589,7 @@ class PanelStore: ObservableObject {
 
                             if !fetchedEpisodes.isEmpty {
                                 let groupTitle = "\(addonName) - \(catName)"
-                                self.registerCategory(groupTitle)
+                                self.registerCategory(groupTitle, for: .series)
                                 let newSeries = ChannelItem(
                                     name: itemName,
                                     group: groupTitle,
@@ -1590,7 +1590,7 @@ struct AddEditChannelSheet: View {
                 }
 
                 // قسم تعدد الصوت/المعلقين للبث المباشر أو السيرفرات الإضافية للأفلام
-                Section(header: Text(type == .live ? "4. الصوتيات / المعلقين الإضافيين (مثل معلق 1، معلق 2)" : "4. السيرفرات الإضافية (\(extraStreams.count))")) {
+                Section(header: Text("4. مصادر بث بديلة (\(extraStreams.count))")) {
                     ForEach(extraStreams) { st in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1605,21 +1605,21 @@ struct AddEditChannelSheet: View {
                     }
 
                     VStack(spacing: 8) {
-                        TextField(type == .live ? "اسم المعلق / الصوت (مثال: فهد العتيبي)" : "اسم السيرفر (مثال: 4K سريع)", text: $newStreamName)
-                        TextField("رابط الصوت / السيرفر الإضافي", text: $newStreamURL)
+                        TextField("اسم المصدر البديل (مثال: سيرفر احتياطي)", text: $newStreamName)
+                        TextField("رابط البث البديل", text: $newStreamURL)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                         Button {
                             let cleanU = newStreamURL.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !cleanU.isEmpty else { return }
                             let label = newStreamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? (type == .live ? "معلق \(extraStreams.count + 1)" : "سيرفر \(extraStreams.count + 1)")
+                                ? "مصدر بديل \(extraStreams.count + 1)"
                                 : newStreamName
                             extraStreams.append(StreamServerOption(name: label, url: cleanU))
                             newStreamName = ""
                             newStreamURL = ""
                         } label: {
-                            Label(type == .live ? "إضافة صوت معلق" : "إضافة سيرفر", systemImage: "plus.circle.fill")
+                            Label("إضافة مصدر بديل", systemImage: "plus.circle.fill")
                                 .foregroundColor(.purple)
                         }
                     }
@@ -2311,7 +2311,7 @@ struct StreamPlayerView: View {
             let ep = item.episodes[selectedEpisodeIndex]
             return ep.servers.isEmpty ? [StreamServerOption(name: "الرابط الأساسي", url: ep.url)] : ep.servers
         }
-        var list = [StreamServerOption(name: item.type == .live ? "الصوت الأساسي" : "السيرفر الأساسي", url: item.url)]
+        var list = [StreamServerOption(name: "المصدر الأساسي", url: item.url)]
         for extra in item.extraStreams where extra.url != item.url {
             list.append(extra)
         }
