@@ -307,50 +307,72 @@ class PanelStore: ObservableObject {
         if pull { pullFromCloud() }
     }
 
-    // MARK: - إدارة الأقسام (بدون إعادة إنشاء للأقسام المحذوفة)
-    var allAvailableGroups: [String] {
-        let fromChannels = channels.map { $0.group }
-        return Array(Set(savedCategories + fromChannels)).filter { !$0.isEmpty }.sorted()
+    // MARK: - أقسام مستقلة لكل نوع محتوى
+    private func typedCategoryKey(_ name: String, type: MediaType) -> String {
+        "\(type.rawValue)::\(name)"
     }
 
-    func registerCategory(_ name: String) {
+    private func decodedCategory(_ stored: String) -> (type: MediaType?, name: String) {
+        guard let separator = stored.range(of: "::"),
+              let type = MediaType.allCases.first(where: { $0.rawValue == String(stored[..<separator.lowerBound]) }) else {
+            return (nil, stored)
+        }
+        return (type, String(stored[separator.upperBound...]))
+    }
+
+    var allAvailableGroups: [String] {
+        let stored = savedCategories.map { decodedCategory($0).name }
+        return Array(Set(stored + channels.map { $0.group })).filter { !$0.isEmpty }.sorted()
+    }
+
+    func groups(for type: MediaType) -> [String] {
+        let stored = savedCategories.compactMap { value -> String? in
+            let decoded = decodedCategory(value)
+            return decoded.type == nil || decoded.type == type ? decoded.name : nil
+        }
+        let used = channels.filter { $0.type == type }.map { $0.group }
+        return Array(Set(stored + used)).filter { !$0.isEmpty }.sorted()
+    }
+
+    func registerCategory(_ name: String, for type: MediaType? = nil) {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !clean.isEmpty && !savedCategories.contains(clean) {
-            savedCategories.append(clean)
+        guard !clean.isEmpty else { return }
+        let stored = type.map { typedCategoryKey(clean, type: $0) } ?? clean
+        if !savedCategories.contains(stored) {
+            savedCategories.append(stored)
         }
     }
 
-    func renameCategory(oldName: String, newName: String) {
+    func renameCategory(oldName: String, newName: String, for type: MediaType? = nil) {
         let cleanNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanNew.isEmpty, cleanNew != oldName else { return }
+        let oldKey = type.map { typedCategoryKey(oldName, type: $0) } ?? oldName
+        let newKey = type.map { typedCategoryKey(cleanNew, type: $0) } ?? cleanNew
 
-        if let idx = savedCategories.firstIndex(of: oldName) {
-            savedCategories[idx] = cleanNew
-        } else if !savedCategories.contains(cleanNew) {
-            savedCategories.append(cleanNew)
+        if let index = savedCategories.firstIndex(of: oldKey) {
+            savedCategories[index] = newKey
+        } else if !savedCategories.contains(newKey) {
+            savedCategories.append(newKey)
         }
 
-        for i in channels.indices {
-            if channels[i].group == oldName {
-                channels[i].group = cleanNew
-            }
+        for index in channels.indices where channels[index].group == oldName && (type == nil || channels[index].type == type) {
+            channels[index].group = cleanNew
         }
         save()
         syncToCloud()
     }
 
-    func deleteCategory(_ categoryName: String, deleteChannelsInside: Bool) {
-        savedCategories.removeAll { $0 == categoryName }
+    func deleteCategory(_ categoryName: String, deleteChannelsInside: Bool, for type: MediaType? = nil) {
+        let key = type.map { typedCategoryKey(categoryName, type: $0) } ?? categoryName
+        savedCategories.removeAll { $0 == key }
         if deleteChannelsInside {
-            channels.removeAll { $0.group == categoryName }
+            channels.removeAll { $0.group == categoryName && (type == nil || $0.type == type) }
         } else {
-            for i in channels.indices {
-                if channels[i].group == categoryName {
-                    channels[i].group = "عام"
-                }
+            for index in channels.indices where channels[index].group == categoryName && (type == nil || channels[index].type == type) {
+                channels[index].group = "عام"
             }
-            if !channels.filter({ $0.group == "عام" }).isEmpty {
-                registerCategory("عام")
+            if channels.contains(where: { $0.group == "عام" && (type == nil || $0.type == type) }) {
+                registerCategory("عام", for: type)
             }
         }
         save()
@@ -374,7 +396,7 @@ class PanelStore: ObservableObject {
         let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanURL.isEmpty else { return }
         let finalGroup = group.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "عام" : group.trimmingCharacters(in: .whitespacesAndNewlines)
-        registerCategory(finalGroup)
+        registerCategory(finalGroup, for: type)
 
         let item = ChannelItem(
             name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "عنصر جديد" : name,
@@ -397,7 +419,7 @@ class PanelStore: ObservableObject {
 
     func updateChannel(_ updated: ChannelItem) {
         if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
-            registerCategory(updated.group)
+            registerCategory(updated.group, for: updated.type)
             channels[idx] = updated
             save()
             checkStreamHealth(id: updated.id)
@@ -522,7 +544,7 @@ class PanelStore: ObservableObject {
                             let (servers, subs) = await fetchServersAndSubs(streamPath: "movie/\(itemId)")
                             if let firstServer = servers.first {
                                 let groupTitle = "\(addonName) - \(catName)"
-                                self.registerCategory(groupTitle)
+                                self.registerCategory(groupTitle, for: type == "movie" ? .vod : .series)
                                 let newMovie = ChannelItem(
                                     name: itemName,
                                     group: groupTitle,
@@ -625,7 +647,7 @@ class PanelStore: ObservableObject {
                     currentLogo = lg
                 }
             } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-                registerCategory(currentGroup)
+                registerCategory(currentGroup, for: detectedType)
                 let detectedType: MediaType
                 if trimmed.contains("/movie/") || trimmed.hasSuffix(".mp4") || trimmed.hasSuffix(".mkv") {
                     detectedType = .vod
@@ -1374,6 +1396,7 @@ struct ManageCategoriesSheet: View {
     @ObservedObject var store: PanelStore
     @Binding var selectedGroup: String
     @State private var newCatName = ""
+    @State private var selectedType: MediaType = .live
     @State private var categoryToRename: String?
     @State private var renameText = ""
     @State private var categoryToDelete: String?
@@ -1381,11 +1404,20 @@ struct ManageCategoriesSheet: View {
     var body: some View {
         NavigationView {
             Form {
+                Section(header: Text("نوع المحتوى")) {
+                    Picker("الأقسام تخص", selection: $selectedType) {
+                        ForEach(MediaType.allCases, id: \.self) { type in
+                            Text(type.rawValue).tag(type)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Section(header: Text("إنشاء قسم جديد")) {
                     HStack {
                         TextField("اسم القسم (مثال: الرياضية، وثائقي)", text: $newCatName)
                         Button("إضافة") {
-                            store.registerCategory(newCatName)
+                            store.registerCategory(newCatName, for: selectedType)
                             store.forceSaveNow()
                             newCatName = ""
                         }
@@ -1394,11 +1426,11 @@ struct ManageCategoriesSheet: View {
                 }
 
                 Section(header: Text("الأقسام الحالية (اضغط لتغيير الاسم أو اسحب للحذف)")) {
-                    ForEach(store.allAvailableGroups, id: \.self) { cat in
+                    ForEach(store.groups(for: selectedType), id: \.self) { cat in
                         HStack {
                             Text(cat)
                             Spacer()
-                            Text("\(store.channels.filter { $0.group == cat }.count) عنصر")
+                            Text("\(store.channels.filter { $0.group == cat && $0.type == selectedType }.count) عنصر")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Image(systemName: "pencil")
@@ -1412,7 +1444,7 @@ struct ManageCategoriesSheet: View {
                         }
                     }
                     .onDelete { idx in
-                        let items = store.allAvailableGroups
+                        let items = store.groups(for: selectedType)
                         if let first = idx.first {
                             categoryToDelete = items[first]
                         }
@@ -1431,7 +1463,7 @@ struct ManageCategoriesSheet: View {
                 Button("حفظ التعديل") {
                     if let old = categoryToRename {
                         let cleanNew = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        store.renameCategory(oldName: old, newName: cleanNew)
+                        store.renameCategory(oldName: old, newName: cleanNew, for: selectedType)
                         if selectedGroup == old && !cleanNew.isEmpty {
                             selectedGroup = cleanNew
                         }
@@ -1446,14 +1478,14 @@ struct ManageCategoriesSheet: View {
             ), titleVisibility: .visible) {
                 Button("حذف القسم مع جميع المحتوى بداخله", role: .destructive) {
                     if let target = categoryToDelete {
-                        store.deleteCategory(target, deleteChannelsInside: true)
+                        store.deleteCategory(target, deleteChannelsInside: true, for: selectedType)
                         if selectedGroup == target { selectedGroup = "الكل" }
                     }
                     categoryToDelete = nil
                 }
                 Button("حذف القسم فقط ونقل المحتوى إلى (عام)") {
                     if let target = categoryToDelete {
-                        store.deleteCategory(target, deleteChannelsInside: false)
+                        store.deleteCategory(target, deleteChannelsInside: false, for: selectedType)
                         if selectedGroup == target { selectedGroup = "الكل" }
                     }
                     categoryToDelete = nil
@@ -1525,7 +1557,7 @@ struct AddEditChannelSheet: View {
                 Section(header: Text("2. القسم")) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(store.channels.filter { $0.type == type }.map { $0.group }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.sorted(), id: \.self) { existingGrp in
+                            ForEach(store.groups(for: type), id: \.self) { existingGrp in
                                 Button(action: { group = existingGrp }) {
                                     Text(existingGrp)
                                         .font(.caption.bold())
