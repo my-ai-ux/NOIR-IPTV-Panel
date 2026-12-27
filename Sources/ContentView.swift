@@ -517,6 +517,21 @@ class PanelStore: ObservableObject {
                             var foundServers: [StreamServerOption] = []
                             var foundSubs: [SubtitleTrack] = []
 
+                            func appendSubtitles(_ rows: [[String: Any]]) {
+                                for row in rows {
+                                    guard let subtitleURL = row["url"] as? String,
+                                          subtitleURL.hasPrefix("http") else { continue }
+                                    let rawLanguage = (row["lang"] as? String) ?? (row["language"] as? String) ?? "غير محدد"
+                                    let language: String
+                                    switch rawLanguage.lowercased() {
+                                    case "ara", "ar": language = "العربية"
+                                    case "eng", "en": language = "الإنجليزية"
+                                    default: language = rawLanguage
+                                    }
+                                    foundSubs.append(SubtitleTrack(lang: language, url: subtitleURL))
+                                }
+                            }
+
                             if let sURL = URL(string: "\(baseURL)/stream/\(streamPath).json"),
                                let (sData, _) = try? await URLSession.shared.data(from: sURL),
                                let sJson = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
@@ -540,7 +555,9 @@ class PanelStore: ObservableObject {
                                             language: language
                                         ))
                                     }
+                                    appendSubtitles(st["subtitles"] as? [[String: Any]] ?? [])
                                 }
+                                appendSubtitles(sJson["subtitles"] as? [[String: Any]] ?? [])
                             }
 
                             // جلب الترجمات من OpenSubtitles Stremio Addon
@@ -548,13 +565,11 @@ class PanelStore: ObservableObject {
                                let (subData, _) = try? await URLSession.shared.data(from: subURL),
                                let subJson = try? JSONSerialization.jsonObject(with: subData) as? [String: Any],
                                let subs = subJson["subtitles"] as? [[String: Any]] {
-                                for s in subs {
-                                    if let u = s["url"] as? String, let l = s["lang"] as? String {
-                                        foundSubs.append(SubtitleTrack(lang: l == "ara" ? "العربية" : l, url: u))
-                                    }
-                                }
+                                appendSubtitles(subs)
                             }
 
+                            var seenSubtitleURLs = Set<String>()
+                            foundSubs = foundSubs.filter { seenSubtitleURLs.insert($0.url).inserted }
                             return (foundServers, foundSubs)
                         }
 
