@@ -2558,7 +2558,7 @@ struct StreamPlayerView: View {
             ZStack {
                 Color.black
                 if let player {
-                    if isAudioOnly || item.audioOnly {
+                    if isAudioOnly {
                         VStack(spacing: 12) {
                             MediaArtworkView(url: item.logo, type: item.type, width: 112)
                             Text("تشغيل صوت فقط").font(.headline).foregroundColor(.white)
