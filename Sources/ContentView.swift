@@ -882,28 +882,45 @@ class PanelStore: ObservableObject {
 
     func checkStreamHealth(id: UUID) {
         guard let index = channels.firstIndex(where: { $0.id == id }),
-              let url = URL(string: channels[index].url) else { return }
+              let url = URL(string: channels[index].url),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
 
         channels[index].health = .checking
         let startTime = Date()
+        var headRequest = URLRequest(url: url)
+        headRequest.httpMethod = "HEAD"
+        headRequest.timeoutInterval = 8
+        headRequest.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 8
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+        let session = URLSession.shared
+        session.dataTask(with: headRequest) { _, response, error in
+            let headStatus = (response as? HTTPURLResponse)?.statusCode
+            let headSucceeded = error == nil && headStatus.map { (200...399).contains($0) } == true
 
-        URLSession.shared.dataTask(with: request) { _, response, error in
-            let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
-            Task { @MainActor in
-                guard let idx = self.channels.firstIndex(where: { $0.id == id }) else { return }
-                if let http = response as? HTTPURLResponse, (200...399).contains(http.statusCode), error == nil {
-                    self.channels[idx].health = .online
-                    self.channels[idx].pingMs = elapsed
-                } else {
-                    self.channels[idx].health = .offline
-                    self.channels[idx].pingMs = nil
+            let finish: (Bool) -> Void = { isOnline in
+                let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
+                Task { @MainActor in
+                    guard let idx = self.channels.firstIndex(where: { $0.id == id }) else { return }
+                    self.channels[idx].health = isOnline ? .online : .offline
+                    self.channels[idx].pingMs = isOnline ? elapsed : nil
                 }
             }
+
+            if headSucceeded {
+                finish(true)
+                return
+            }
+
+            // كثير من خوادم IPTV تمنع HEAD رغم أن رابط GET يعمل.
+            var getRequest = URLRequest(url: url)
+            getRequest.httpMethod = "GET"
+            getRequest.timeoutInterval = 8
+            getRequest.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+            getRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            session.dataTask(with: getRequest) { _, getResponse, getError in
+                let status = (getResponse as? HTTPURLResponse)?.statusCode
+                finish(getError == nil && status.map { (200...399).contains($0) || $0 == 416 } == true)
+            }.resume()
         }.resume()
     }
 
