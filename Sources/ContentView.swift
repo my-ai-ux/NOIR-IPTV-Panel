@@ -645,7 +645,71 @@ class PanelStore: ObservableObject {
     }
 
     // MARK: - تحليل M3U و Xtream
-    func importFromM3UURL(    func importFromM3UURL(
+    func importM3U(rawText: String, defaultType: MediaType = .live) -> Int {
+        let lines = rawText.components(separatedBy: .newlines)
+        var currentName = ""
+        var currentGroup = "مستورد"
+        var currentLogo = ""
+        var importedCount = 0
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("#EXTINF:") {
+                if let commaRange = trimmed.range(of: ",", options: .backwards) {
+                    currentName = String(trimmed[commaRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                }
+                if let grp = extractAttribute(from: trimmed, key: "group-title") {
+                    currentGroup = grp.isEmpty ? "مستورد" : grp
+                }
+                if let lg = extractAttribute(from: trimmed, key: "tvg-logo") {
+                    currentLogo = lg
+                }
+            } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+                let parsedURL = URLComponents(string: trimmed)
+                let urlPath = (parsedURL?.path ?? trimmed).lowercased()
+                var cleanGroup = currentGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detectedType: MediaType
+
+                if cleanGroup.hasPrefix("[مباشر] ") {
+                    detectedType = .live
+                    cleanGroup = String(cleanGroup.dropFirst("[مباشر] ".count))
+                } else if cleanGroup.hasPrefix("[أفلام] ") {
+                    detectedType = .vod
+                    cleanGroup = String(cleanGroup.dropFirst("[أفلام] ".count))
+                } else if cleanGroup.hasPrefix("[مسلسلات] ") {
+                    detectedType = .series
+                    cleanGroup = String(cleanGroup.dropFirst("[مسلسلات] ".count))
+                } else if urlPath.contains("/movie/") || [".mp4", ".mkv", ".avi", ".mov"].contains(where: { urlPath.hasSuffix($0) }) {
+                    detectedType = .vod
+                } else if urlPath.contains("/series/") {
+                    detectedType = .series
+                } else {
+                    detectedType = defaultType
+                }
+
+                let finalGroup = cleanGroup.isEmpty ? "مستورد" : cleanGroup
+                registerCategory(finalGroup, for: detectedType)
+                channels.append(ChannelItem(
+                    name: currentName.isEmpty ? "عنصر \(importedCount + 1)" : currentName,
+                    group: finalGroup,
+                    logo: currentLogo,
+                    url: trimmed,
+                    type: detectedType
+                ))
+                importedCount += 1
+                currentName = ""
+                currentLogo = ""
+                currentGroup = "مستورد"
+            }
+        }
+        if importedCount > 0 {
+            save()
+            syncToCloud()
+        }
+        return importedCount
+    }
+
+    func importFromM3UURL(
         _ urlString: String,
         sourceType: String = "M3U",
         sourceName: String = "قائمة M3U",
